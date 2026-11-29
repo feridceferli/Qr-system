@@ -18,6 +18,20 @@ const initial = {
     { id: 'lemonade', name: 'Nanəli limonad', category: 'İçkilər', description: 'Təzə limon, nanə və buz', price: 550, minutes: 5, active: true }
   ]
 };
+const sampleIngredients = {
+  burger: 'Burger çörəyi, mal əti, çedar, turşu xiyar, ev sousu',
+  pasta: 'Makaron, göbələk, qaymaq, parmezan',
+  salad: 'Toyuq filesi, kahı, parmezan, kruton, Sezar sousu',
+  cake: 'Krem pendir, qaymaq, yumurta, şəkər, şokolad sousu',
+  lemonade: 'Limon, nanə, buz'
+};
+const maxPhotoSize = 160 * 1024;
+const sampleFor = item => initial.menu.find(sample => sample.id === item.id && sample.name === item.name);
+function displayMenuItem({ photo, ...item }) {
+  const sample = sampleFor(item);
+  return { ...item, ingredients: item.ingredients ?? (sample && sample.description === item.description ? sampleIngredients[item.id] : ''),
+    image: photo ? '/food/' + item.id + '/' + photo.version + '.jpg' : sample ? '/food/' + item.id + '.webp' : null };
+}
 
 const pool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL }) : null;
 let sqlite;
@@ -89,12 +103,12 @@ function isAdmin(req) {
   const match = /(?:^|; )admin=(\d+)\.([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '');
   return match && Number(match[1]) > Date.now() && same(sign(match[1]), match[2]);
 }
-async function payload(req) {
+async function payload(req, limit = 16000) {
   if (req.headers['content-type'] !== 'application/json') fail(415, 'JSON tələb olunur.');
   let body = '';
   for await (const part of req) {
     body += part;
-    if (body.length > 16000) fail(413, 'Məlumat çox böyükdür.');
+    if (body.length > limit) fail(413, 'Məlumat çox böyükdür.');
   }
   let data;
   try { data = JSON.parse(body); } catch { fail(400, 'Məlumatı oxumaq mümkün olmadı.'); }
@@ -126,7 +140,7 @@ async function api(req, res, url) {
   if (route === 'table' && method === 'GET') return state(data => {
     const table = data.tables.find(entry => entry.id === id && entry.active);
     if (!table) fail(404, 'Bu masa aktiv deyil. Masanın QR kodunu yenidən yoxlayın.');
-    return { name: table.name, menu: data.menu.filter(item => item.active) };
+    return { name: table.name, menu: data.menu.filter(item => item.active).map(displayMenuItem) };
   });
   if (route === 'order' && method === 'GET') return state(data => {
     const order = data.orders.find(entry => entry.id === id);
@@ -161,10 +175,11 @@ async function api(req, res, url) {
   if (route !== 'admin') fail(404, 'Səhifə tapılmadı.');
   if (!isAdmin(req)) fail(401, 'Panelə daxil olun.');
   if (method === 'GET' && !id) return state(data => ({ ...data,
+    menu: data.menu.map(displayMenuItem),
     orders: data.orders.filter((order, index) => index < 100 || ['new', 'preparing', 'ready'].includes(order.status)).map(publicOrder)
   }));
   if (method === 'POST') {
-    const body = await payload(req);
+    const body = await payload(req, id === 'menu' ? Math.ceil(maxPhotoSize / 3) * 4 + 12000 : undefined);
     return state(data => {
       if (id === 'table') {
         const name = clean(body.name, 40);
@@ -182,10 +197,20 @@ async function api(req, res, url) {
         const name = clean(body.name, 80);
         const category = clean(body.category, 40);
         if (!name || !category || !integer(body.price, 1, 10000000) || !integer(body.minutes, 1, 240)) fail(400, 'Adı, kateqoriyanı, qiyməti və müddəti yoxlayın.');
-        const item = { id: existing?.id || token(), name, category, description: clean(body.description, 160), price: body.price, minutes: body.minutes, active: body.active !== false };
+        const ingredients = clean(body.ingredients ?? (existing && displayMenuItem(existing).ingredients), 600);
+        let photo = existing?.photo;
+        if (body.photo !== undefined) {
+          if (typeof body.photo !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(body.photo)) fail(400, 'Şəkil yanlışdır.');
+          const bytes = Buffer.from(body.photo, 'base64');
+          if (bytes.length > maxPhotoSize || bytes.length < 5 || bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) fail(400, 'Şəkil JPEG formatında və 160 KB-dan kiçik olmalıdır.');
+          photo = { data: body.photo, version: token() };
+        }
+        const item = { id: existing?.id || token(), name, category, description: clean(body.description, 160), ingredients, photo, price: body.price, minutes: body.minutes, active: body.active !== false };
+        if (item.active && !ingredients) fail(400, 'Yeməyin tərkibini yazın.');
+        if (item.active && !displayMenuItem(item).image) fail(400, 'Yemək üçün şəkil seçin.');
         if (existing) Object.assign(existing, item);
         else data.menu.push(item);
-        return item;
+        return displayMenuItem(item);
       }
       if (id === 'order') {
         const order = data.orders.find(entry => entry.id === extra);
@@ -208,7 +233,7 @@ const files = { '/app.js': 'text/javascript', '/style.css': 'text/css', '/manife
 const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+  res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
   try {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname.startsWith('/api/')) {
@@ -216,6 +241,20 @@ const server = http.createServer(async (req, res) => {
       const result = await api(req, res, url);
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       return res.end(JSON.stringify(result));
+    }
+    const samplePhoto = /^\/food\/(burger|pasta|salad|cake|lemonade)\.webp$/.exec(url.pathname);
+    if (samplePhoto && req.method === 'GET') {
+      res.setHeader('Content-Type', 'image/webp');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.end(fs.readFileSync(path.join(__dirname, 'public', 'food', samplePhoto[1] + '.webp')));
+    }
+    const uploadedPhoto = /^\/food\/([a-z0-9]{1,36})\/([a-f0-9]{36})\.jpg$/.exec(url.pathname);
+    if (uploadedPhoto && req.method === 'GET') {
+      const photo = await state(data => data.menu.find(item => item.id === uploadedPhoto[1])?.photo);
+      if (!photo || photo.version !== uploadedPhoto[2]) fail(404, 'Şəkil tapılmadı.');
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.end(Buffer.from(photo.data, 'base64'));
     }
     const qr = /^\/qr\/([a-f0-9]{36})\.svg$/.exec(url.pathname);
     if (qr && req.method === 'GET') {

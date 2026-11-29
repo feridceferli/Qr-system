@@ -47,6 +47,38 @@ function minutes(order) {
   return left ? `Təxminən ${left} dəqiqə` : 'Müddət yenilənir';
 }
 
+function ingredientsLine(item) {
+  return `<p class="ingredients"><strong>Tərkibi:</strong> ${escape(item.ingredients || 'Qeyd edilməyib')}</p>`;
+}
+
+async function encodePhoto(file) {
+  if (file.size > 12 * 1024 * 1024) throw new Error('Şəkil 12 MB-dan kiçik olmalıdır.');
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 760 / Math.max(image.naturalWidth, image.naturalHeight));
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext('2d', { alpha: false });
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.84, 0.7, 0.52, 0.35]) {
+      const encoded = canvas.toDataURL('image/jpeg', quality).split(',')[1];
+      if (encoded.length <= Math.floor(160 * 1024 / 3) * 4) return encoded;
+    }
+    throw new Error('Şəkil çox böyükdür. Daha kiçik şəkil seçin.');
+  } catch (error) {
+    if (error.name === 'EncodingError') throw new Error('Şəkil açıla bilmədi. JPG, PNG və ya WebP faylı seçin.');
+    throw error;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 async function menu(tableId) {
   const table = await api('table/' + tableId);
   const cart = new Map();
@@ -65,8 +97,11 @@ async function menu(tableId) {
   function render(restore) {
     document.querySelector('#categories').innerHTML = ['', ...categories].map((name, index) => `<button type="button" data-category="${index}" aria-pressed="${name === category}">${escape(name || 'Hamısı')}</button>`).join('');
     document.querySelector('#products').innerHTML = table.menu.filter(item => !category || category === item.category).map(item => `
-      <article class="product"><div class="product-copy"><span class="eyebrow">${escape(item.category)}</span>
-      <h2>${escape(item.name)}</h2><p>${escape(item.description)}</p></div>
+      <article class="product">${item.image ? `<img class="product-photo" src="${escape(item.image)}" alt="${escape(item.name)}" width="760" height="475" loading="lazy" decoding="async">` : ''}
+      <div class="product-copy"><span class="eyebrow">${escape(item.category)}</span>
+      <h2>${escape(item.name)}</h2>
+      ${item.description && !item.ingredients ? `<p>${escape(item.description)}</p>` : ''}
+      ${ingredientsLine(item)}</div>
       <div class="product-bottom"><strong>${money(item.price)}</strong>
       <div class="stepper">${cart.has(item.id) ? `<button type="button" data-item="${item.id}" data-delta="-1" aria-label="${escape(item.name)} sayını azalt">−</button><output>${cart.get(item.id)}</output>` : ''}
       <button type="button" data-item="${item.id}" data-delta="1" aria-label="${escape(item.name)} əlavə et" ${cart.get(item.id) === 20 ? 'disabled' : ''}>+</button></div></div>
@@ -185,7 +220,10 @@ async function admin() {
       ${table ? '' : `<label>Kateqoriya<input name="category" maxlength="40" value="${escape(item.category)}" required></label>
       <div class="fields"><label>Qiymət (₼)<input type="number" name="price" min="0.01" max="100000" step="0.01" value="${item.price ? item.price / 100 : ''}" required></label>
       <label>Dəqiqə<input type="number" name="minutes" min="1" max="240" value="${item.minutes || 10}" required></label></div>
-      <label>Təsvir<textarea name="description" maxlength="160" rows="2">${escape(item.description)}</textarea></label>`}
+      <label>Təsvir<textarea name="description" maxlength="160" rows="2">${escape(item.description)}</textarea></label>
+      <label>Tərkibi<textarea name="ingredients" maxlength="600" rows="3" placeholder="Məsələn, toyuq filesi, kahı, parmezan">${escape(item.ingredients)}</textarea></label>
+      ${item.image ? `<img class="editor-photo" src="${escape(item.image)}" alt="${escape(item.name)}">` : ''}
+      <label>Yeməyin şəkli<input type="file" name="photo" accept="image/jpeg,image/png,image/webp"></label>`}
       <label class="check"><input type="checkbox" name="active" ${item.active === false ? '' : 'checked'}> Aktiv</label>
       <button class="primary" type="submit">Yadda saxla</button></form>`;
   }
@@ -212,6 +250,7 @@ async function admin() {
       content.innerHTML = `<div class="grid">${editor('menu')}${current.menu.map(item => `
         <article class="panel"><div class="row"><h2>${escape(item.name)}</h2><span class="status">${item.active ? 'Aktiv' : 'Bağlı'}</span></div>
         <p class="muted">${escape(item.category)} · ${money(item.price)} · ${item.minutes} dəq</p>
+        ${ingredientsLine(item)}
         <button class="button" type="button" data-edit="${item.id}">Redaktə et</button></article>`).join('')}</div>`;
       if (expanded) content.insertAdjacentHTML('afterbegin', editor('menu', current.menu.find(item => item.id === expanded)));
     }
@@ -223,8 +262,11 @@ async function admin() {
           await api('admin/order/' + form.dataset.order, { status: button.value, minutes: Number(data.get('minutes')) });
         } else {
           const { type, id } = form.dataset;
+          const file = data.get('photo');
+          const photo = file?.size ? await encodePhoto(file) : undefined;
           await api('admin/' + type + (id ? '/' + id : ''), {
             name: data.get('name'), category: data.get('category'), description: data.get('description'),
+            ingredients: data.get('ingredients'), photo,
             price: Math.round(Number(data.get('price')) * 100), minutes: Number(data.get('minutes')), active: data.has('active')
           });
           expanded = '';
