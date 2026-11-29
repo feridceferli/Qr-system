@@ -1,0 +1,288 @@
+const app = document.querySelector('#app');
+const header = document.querySelector('#header-action');
+const notice = document.querySelector('#notice');
+const money = cents => (cents / 100).toFixed(2).replace('.', ',') + ' ₼';
+const time = date => new Intl.DateTimeFormat('az-AZ', { timeZone: 'Asia/Baku', hour: '2-digit', minute: '2-digit' }).format(date);
+const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
+const label = { new: 'Qəbul gözləyir', preparing: 'Hazırlanır', ready: 'Hazırdır', served: 'Təqdim edildi', cancelled: 'Ləğv edildi' };
+const remaining = order => Math.max(0, Math.ceil((order.eta - Date.now()) / 60000));
+const storage = {
+  get(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} }
+};
+let noticeTimer;
+function show(message) {
+  notice.textContent = message;
+  notice.classList.add('visible');
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => notice.classList.remove('visible'), 4500);
+}
+async function api(route, body) {
+  const response = await fetch('/api/' + route, body === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const data = await response.json();
+  if (!response.ok) throw Object.assign(new Error(data.error), { status: response.status });
+  return data;
+}
+function submit(form, action) {
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = event.submitter || form.querySelector('button');
+    button.disabled = true;
+    try { await action(new FormData(form), button); }
+    catch (error) { show(error.message); }
+    finally { button.disabled = false; }
+  });
+}
+function status(order) {
+  return `<span class="status ${order.status}">${label[order.status]}</span>`;
+}
+function orderLines(order) {
+  return order.items.map(item => `<div class="line"><span>${item.quantity} × ${escape(item.name)}</span><strong>${money(item.price * item.quantity)}</strong></div>`).join('');
+}
+function minutes(order) {
+  if (!['new', 'preparing'].includes(order.status)) return label[order.status];
+  const left = remaining(order);
+  return left ? `Təxminən ${left} dəqiqə` : 'Müddət yenilənir';
+}
+
+async function menu(tableId) {
+  const table = await api('table/' + tableId);
+  const cart = new Map();
+  const categories = [...new Set(table.menu.map(item => item.category))];
+  let category = '';
+  let requestId;
+  let note = '';
+  const lastOrder = storage.get('order:' + tableId);
+  if (typeof lastOrder === 'string' && /^[a-f0-9]{36}$/.test(lastOrder)) header.innerHTML = `<a class="quiet" href="/sifarish/${lastOrder}">Son sifarişim</a>`;
+  app.innerHTML = `<section class="hero">
+    <span class="eyebrow"><i></i> ${escape(table.name)}</span>
+    <h1>Menyu</h1><p>Sevdiyiniz yeməkləri seçin, sifarişinizi birbaşa mətbəxə göndərin.</p>
+    </section><nav id="categories" class="tabs" aria-label="Menyu kateqoriyaları"></nav>
+    <section id="products" class="products"></section>
+    <section id="basket" class="basket" hidden></section>`;
+  function render(restore) {
+    document.querySelector('#categories').innerHTML = ['', ...categories].map((name, index) => `<button type="button" data-category="${index}" aria-pressed="${name === category}">${escape(name || 'Hamısı')}</button>`).join('');
+    document.querySelector('#products').innerHTML = table.menu.filter(item => !category || category === item.category).map(item => `
+      <article class="product"><div class="product-copy"><span class="eyebrow">${escape(item.category)}</span>
+      <h2>${escape(item.name)}</h2><p>${escape(item.description)}</p></div>
+      <div class="product-bottom"><strong>${money(item.price)}</strong>
+      <div class="stepper">${cart.has(item.id) ? `<button type="button" data-item="${item.id}" data-delta="-1" aria-label="${escape(item.name)} sayını azalt">−</button><output>${cart.get(item.id)}</output>` : ''}
+      <button type="button" data-item="${item.id}" data-delta="1" aria-label="${escape(item.name)} əlavə et" ${cart.get(item.id) === 20 ? 'disabled' : ''}>+</button></div></div>
+      </article>`).join('') || '<p>Menyu hazırda boşdur.</p>';
+    const basket = document.querySelector('#basket');
+    basket.hidden = !cart.size;
+    if (cart.size) {
+      const items = table.menu.filter(item => cart.has(item.id)).map(item => ({ ...item, quantity: cart.get(item.id) }));
+      const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+      basket.innerHTML = `<h2>Səbət</h2>${orderLines({items})}<form>
+        <label>Qeyd <span class="muted">(istəyə görə)</span><textarea name="note" maxlength="250" rows="2">${escape(note)}</textarea></label>
+        <button class="primary wide" type="submit">Sifariş ver · ${money(total)}</button>
+      </form>`;
+      basket.querySelector('textarea').addEventListener('input', event => { note = event.target.value; requestId = null; });
+      submit(basket.querySelector('form'), async () => {
+        requestId ||= crypto.randomUUID();
+        const order = await api('order/' + tableId, { requestId, note, items: items.map(({ id, quantity }) => ({ id, quantity })) });
+        storage.set('order:' + tableId, order.id);
+        storage.set('table:' + order.id, tableId);
+        location.assign('/sifarish/' + order.id);
+      });
+    }
+    if (restore) app.querySelector(restore)?.focus({ preventScroll: true });
+  }
+  app.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.category !== undefined) {
+      category = (['', ...categories])[Number(button.dataset.category)];
+      render(`[data-category="${button.dataset.category}"]`);
+    }
+    if (button.dataset.item) {
+      const { item, delta } = button.dataset;
+      const quantity = (cart.get(item) || 0) + Number(delta);
+      if (quantity > 0) cart.set(item, quantity); else cart.delete(item);
+      requestId = null;
+      render(`[data-item="${item}"][data-delta="${quantity === 0 ? 1 : quantity === 20 ? -1 : delta}"]`);
+    }
+  });
+  render();
+}
+
+async function tracking(id) {
+  let order;
+  const tableId = storage.get('table:' + id);
+  async function refresh() {
+    order = await api('order/' + id);
+    app.innerHTML = `<section class="hero compact"><span class="eyebrow"><i></i> ${escape(order.table)}</span>
+      <h1>Sifarişiniz</h1><p>#${id.slice(0, 6).toUpperCase()} · ${time(order.created)}</p></section>
+      <section class="panel tracking"><div class="row">${status(order)}</div>
+      <h2>${minutes(order)}</h2>
+      ${['new', 'preparing'].includes(order.status) ? `<p class="muted">Təxmini hazır olma vaxtı ${time(order.eta)}</p>` : ''}
+      <div class="order-lines">${orderLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
+      ${typeof tableId === 'string' && /^[a-f0-9]{36}$/.test(tableId) ? `<a class="button" href="/m/${tableId}">Menyuya qayıt</a>` : ''}
+      <p id="connection" class="muted" role="status"></p></section>`;
+  }
+  await refresh();
+  let refreshing = false;
+  setInterval(async () => {
+    if (document.hidden || refreshing || ['served', 'cancelled'].includes(order.status)) return;
+    refreshing = true;
+    try { await refresh(); }
+    catch { document.querySelector('#connection').textContent = 'Son yeniləmə alınmadı. Yenidən yoxlanılır.'; }
+    finally { refreshing = false; }
+  }, 4000);
+}
+function adminLogin() {
+  header.innerHTML = '';
+  app.innerHTML = `<section class="hero compact"><span class="eyebrow"><i></i> İşçi girişi</span><h1>İdarəetmə</h1></section>
+    <form class="panel login"><label>Admin şifrəsi<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="primary" type="submit">Daxil ol</button></form>`;
+  submit(app.querySelector('form'), async data => {
+    await api('login', { password: data.get('password') });
+    await admin();
+  });
+}
+let stopAdmin;
+async function admin() {
+  let current;
+  try { current = await api('admin'); }
+  catch (error) { if (error.status === 401) return adminLogin(); throw error; }
+  let tab = 'orders';
+  let expanded = '';
+  let refreshTimer;
+  let updating = false;
+  stopAdmin?.();
+  stopAdmin = () => clearInterval(refreshTimer);
+  header.innerHTML = '<button class="quiet" id="logout" type="button">Çıxış</button>';
+  header.querySelector('button').onclick = async () => {
+    try { await api('logout', {}); stopAdmin(); adminLogin(); }
+    catch (error) { show(error.message); }
+  };
+  app.innerHTML = `<section class="hero compact"><span class="eyebrow"><i></i> İşçi paneli</span><h1>İdarəetmə</h1></section>
+    <nav class="tabs" id="admin-tabs" aria-label="İdarəetmə bölmələri"></nav><section id="admin-content"></section>`;
+  const content = document.querySelector('#admin-content');
+  function actions(order) {
+    if (order.status === 'new' || order.status === 'preparing') return `<div class="order-actions">
+      <label>Dəqiqə<input type="number" name="minutes" min="1" max="240" value="${Math.max(1, remaining(order))}" required></label>
+      <button class="primary" type="submit" value="preparing">${order.status === 'new' ? 'Qəbul et' : 'Vaxtı yenilə'}</button>
+      ${order.status === 'preparing' ? '<button class="button" type="submit" value="ready" formnovalidate>Hazırdır</button>' : ''}
+      <button class="quiet danger" type="submit" value="cancelled" formnovalidate>Ləğv et</button></div>`;
+    return order.status === 'ready' ? '<button class="primary" type="submit" value="served">Təqdim edildi</button>' : '';
+  }
+  function orderCard(order) {
+    return `<article class="panel"><div class="row"><h2>${escape(order.table)}</h2>${status(order)}</div>
+      <p class="muted">#${order.id.slice(0, 6).toUpperCase()} · ${time(order.created)} · ${minutes(order)}</p>
+      <div class="order-lines">${orderLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
+      ${order.note ? `<p class="note">${escape(order.note)}</p>` : ''}
+      <form data-order="${order.id}">${actions(order)}</form></article>`;
+  }
+  function editor(type, item = {}) {
+    const table = type === 'table';
+    return `<form class="panel editor" data-type="${type}" data-id="${item.id || ''}">
+      <h2>${item.id ? 'Redaktə et' : table ? 'Masa əlavə et' : 'Məhsul əlavə et'}</h2>
+      <label>Ad<input name="name" maxlength="${table ? 40 : 80}" value="${escape(item.name)}" required></label>
+      ${table ? '' : `<label>Kateqoriya<input name="category" maxlength="40" value="${escape(item.category)}" required></label>
+      <div class="fields"><label>Qiymət (₼)<input type="number" name="price" min="0.01" max="100000" step="0.01" value="${item.price ? item.price / 100 : ''}" required></label>
+      <label>Dəqiqə<input type="number" name="minutes" min="1" max="240" value="${item.minutes || 10}" required></label></div>
+      <label>Təsvir<textarea name="description" maxlength="160" rows="2">${escape(item.description)}</textarea></label>`}
+      <label class="check"><input type="checkbox" name="active" ${item.active === false ? '' : 'checked'}> Aktiv</label>
+      <button class="primary" type="submit">Yadda saxla</button></form>`;
+  }
+  function render() {
+    const waiting = current.orders.filter(order => order.status === 'new').length;
+    document.querySelector('#admin-tabs').innerHTML = Object.entries({
+      orders: `Sifarişlər${waiting ? ' · ' + waiting : ''}`, tables: 'Masalar', menu: 'Menyu'
+    }).map(([id, name]) => `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}</button>`).join('');
+    if (tab === 'orders') {
+      const active = current.orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status));
+      const history = current.orders.filter(order => !active.includes(order));
+      content.innerHTML = `<h2 class="section-title">Aktiv sifarişlər</h2><div class="grid">${active.map(orderCard).join('') || '<p class="muted">Hazırda aktiv sifariş yoxdur.</p>'}</div>
+        ${history.length ? `<h2 class="section-title">Son tamamlanan sifarişlər</h2><div class="grid">${history.map(orderCard).join('')}</div>` : ''}`;
+    } else if (tab === 'tables') {
+      content.innerHTML = `<div class="grid">${editor('table')}${current.tables.map(table => `
+        <article class="panel table-card"><div class="row"><h2>${escape(table.name)}</h2><span class="status">${table.active ? 'Aktiv' : 'Bağlı'}</span></div>
+        <img src="/qr/${table.id}.svg" alt="${escape(table.name)} üçün QR kod" width="144" height="144">
+        <div class="row wrap"><a class="button" href="/qr/${table.id}.svg" download>QR yüklə</a>
+        <button class="button" type="button" data-copy="${table.id}">NFC linkini kopyala</button>
+        <a class="quiet" href="/m/${table.id}" target="_blank" rel="noopener">Menyunu aç</a>
+        <button class="quiet" type="button" data-edit="${table.id}">Redaktə et</button></div></article>`).join('')}</div>`;
+      if (expanded) content.insertAdjacentHTML('afterbegin', editor('table', current.tables.find(item => item.id === expanded)));
+    } else {
+      content.innerHTML = `<div class="grid">${editor('menu')}${current.menu.map(item => `
+        <article class="panel"><div class="row"><h2>${escape(item.name)}</h2><span class="status">${item.active ? 'Aktiv' : 'Bağlı'}</span></div>
+        <p class="muted">${escape(item.category)} · ${money(item.price)} · ${item.minutes} dəq</p>
+        <button class="button" type="button" data-edit="${item.id}">Redaktə et</button></article>`).join('')}</div>`;
+      if (expanded) content.insertAdjacentHTML('afterbegin', editor('menu', current.menu.find(item => item.id === expanded)));
+    }
+    content.querySelectorAll('form').forEach(form => submit(form, async (data, button) => {
+      updating = true;
+      try {
+        if (form.dataset.order) {
+          if (button.value === 'cancelled' && !confirm('Sifarişi ləğv etmək istəyirsiniz?')) return;
+          await api('admin/order/' + form.dataset.order, { status: button.value, minutes: Number(data.get('minutes')) });
+        } else {
+          const { type, id } = form.dataset;
+          await api('admin/' + type + (id ? '/' + id : ''), {
+            name: data.get('name'), category: data.get('category'), description: data.get('description'),
+            price: Math.round(Number(data.get('price')) * 100), minutes: Number(data.get('minutes')), active: data.has('active')
+          });
+          expanded = '';
+        }
+        current = await api('admin');
+        render();
+        show('Yadda saxlanıldı.');
+      } catch (error) {
+        if (error.status === 401) { stopAdmin(); adminLogin(); }
+        throw error;
+      } finally { updating = false; }
+    }));
+  }
+  app.querySelector('#admin-tabs').onclick = event => {
+    const next = event.target.dataset.tab;
+    if (!next) return;
+    tab = next;
+    expanded = '';
+    render();
+    app.querySelector(`[data-tab="${next}"]`).focus();
+  };
+  content.onclick = async event => {
+    const { edit, copy } = event.target.dataset;
+    if (edit) {
+      expanded = edit;
+      render();
+      content.querySelector('input[name="name"]').focus();
+    }
+    if (copy) {
+      const url = new URL('/m/' + copy, location.origin).href;
+      try { await navigator.clipboard.writeText(url); show('Masa linki kopyalandı.'); }
+      catch { window.prompt('Masa linkini kopyalayın', url); }
+    }
+  };
+  render();
+  refreshTimer = setInterval(async () => {
+    if (document.hidden || tab !== 'orders' || updating || content.contains(document.activeElement)) return;
+    try {
+      const next = await api('admin');
+      if (tab !== 'orders' || updating || content.contains(document.activeElement)) return;
+      if (JSON.stringify(current.orders) !== JSON.stringify(next.orders)) { current = next; render(); }
+    } catch (error) {
+      if (error.status === 401) { stopAdmin(); adminLogin(); }
+      else show('Panel yenilənmədi. Yenidən yoxlanılır.');
+    }
+  }, 4000);
+}
+
+async function start() {
+  const [, route, id] = location.pathname.split('/');
+  if (route === 'admin') return admin();
+  if (route === 'm') return menu(id);
+  if (route === 'sifarish') return tracking(id);
+  header.innerHTML = '<a class="quiet" href="/admin">İşçi girişi</a>';
+  app.innerHTML = `<section class="hero home"><h1>Masa Menyu</h1><p>Menyunu açmaq və sifariş vermək üçün masanızdakı QR kodu oxudun və ya telefonu NFC etiketinə yaxınlaşdırın.</p></section>
+    <section class="panel install"><h2>iPhone-a əlavə et</h2><p>Safari-də Paylaş menyusundan <strong>Ana ekrana əlavə et</strong> seçin və <strong>Veb tətbiq kimi aç</strong> seçimini aktiv edin.</p></section>`;
+}
+start().catch(error => {
+  app.innerHTML = `<section class="panel error"><h1>Səhifə açıla bilmədi</h1><p>${escape(error.message)}</p><a class="button" href="/">Ana səhifə</a></section>`;
+});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
