@@ -147,6 +147,20 @@ async function api(req, res, url) {
     if (!order) fail(404, 'Sifariş tapılmadı.');
     return publicOrder(order);
   });
+  if (route === 'bill' && method === 'POST') {
+    limited('bill:' + ip, 30, 60000);
+    const { payment } = await payload(req);
+    if (payment !== 'cash' && payment !== 'pos') fail(400, 'Ödəniş üsulunu seçin.');
+    return state(data => {
+      const order = data.orders.find(entry => entry.id === id);
+      if (!order) fail(404, 'Sifariş tapılmadı.');
+      if (order.status === 'cancelled') fail(409, 'Ləğv edilmiş sifariş üçün hesab istəmək olmur.');
+      if (order.bill) return order.bill;
+      if (!data.tables.some(table => table.id === order.tableId && table.active)) fail(409, 'Bu masa aktiv deyil.');
+      order.bill = { payment, requested: Date.now(), paid: null };
+      return order.bill;
+    }, true);
+  }
   if (route === 'order' && method === 'POST') {
     limited('order:' + ip, 45, 60000);
     const body = await payload(req);
@@ -176,7 +190,8 @@ async function api(req, res, url) {
   if (!isAdmin(req)) fail(401, 'Panelə daxil olun.');
   if (method === 'GET' && !id) return state(data => ({ ...data,
     menu: data.menu.map(displayMenuItem),
-    orders: data.orders.filter((order, index) => index < 100 || ['new', 'preparing', 'ready'].includes(order.status)).map(publicOrder)
+    orders: data.orders.filter((order, index) => index < 100 || ['new', 'preparing', 'ready'].includes(order.status)
+      || (order.bill && !order.bill.paid && order.status !== 'cancelled')).map(publicOrder)
   }));
   if (method === 'POST') {
     const body = await payload(req, id === 'menu' ? Math.ceil(maxPhotoSize / 3) * 4 + 12000 : undefined);
@@ -211,6 +226,12 @@ async function api(req, res, url) {
         if (existing) Object.assign(existing, item);
         else data.menu.push(item);
         return displayMenuItem(item);
+      }
+      if (id === 'bill') {
+        const order = data.orders.find(entry => entry.id === extra);
+        if (!order?.bill || order.status === 'cancelled') fail(404, 'Hesab sorğusu tapılmadı.');
+        order.bill.paid ??= Date.now();
+        return order.bill;
       }
       if (id === 'order') {
         const order = data.orders.find(entry => entry.id === extra);

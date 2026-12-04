@@ -5,6 +5,7 @@ const money = cents => (cents / 100).toFixed(2).replace('.', ',') + ' ₼';
 const time = date => new Intl.DateTimeFormat('az-AZ', { timeZone: 'Asia/Baku', hour: '2-digit', minute: '2-digit' }).format(date);
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const label = { new: 'Qəbul gözləyir', preparing: 'Hazırlanır', ready: 'Hazırdır', served: 'Təqdim edildi', cancelled: 'Ləğv edildi' };
+const paymentLabel = { cash: 'Nağd', pos: 'POS-terminal' };
 const remaining = order => Math.max(0, Math.ceil((order.eta - Date.now()) / 60000));
 const storage = {
   get(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } },
@@ -146,22 +147,49 @@ async function menu(tableId) {
 
 async function tracking(id) {
   let order;
+  let sendingBill = false;
+  let payment = '';
   const tableId = storage.get('table:' + id);
+  function renderBill() {
+    const panel = document.querySelector('#bill-panel');
+    if (!panel || order.status === 'cancelled') return;
+    if (order.bill) {
+      panel.innerHTML = `<p class="note" role="status">${order.bill.paid ? 'Ödənilib' : 'Hesab istəyi işçiyə göndərildi'} · ${paymentLabel[order.bill.payment]}</p>`;
+      return;
+    }
+    panel.innerHTML = `<form><label>Ödəniş üsulu<select name="payment" required>
+      <option value="">Seçin</option>
+      ${Object.entries(paymentLabel).map(([key, name]) => `<option value="${key}" ${payment === key ? 'selected' : ''}>${name}</option>`).join('')}
+      </select></label><button class="primary" type="submit">Hesabı istə</button></form>`;
+    const form = panel.querySelector('form');
+    form.elements.payment.onchange = event => { payment = event.target.value; };
+    submit(form, async data => {
+      sendingBill = true;
+      try {
+        order.bill = await api('bill/' + id, { payment: data.get('payment') });
+        renderBill();
+      } finally { sendingBill = false; }
+    });
+  }
   async function refresh() {
-    order = await api('order/' + id);
+    const next = await api('order/' + id);
+    if (sendingBill || document.querySelector('#bill-panel')?.contains(document.activeElement)) return;
+    order = next;
     app.innerHTML = `<section class="hero compact"><span class="eyebrow"><i></i> ${escape(order.table)}</span>
       <h1>Sifarişiniz</h1><p>#${id.slice(0, 6).toUpperCase()} · ${time(order.created)}</p></section>
       <section class="panel tracking"><div class="row">${status(order)}</div>
       <h2>${minutes(order)}</h2>
       ${['new', 'preparing'].includes(order.status) ? `<p class="muted">Təxmini hazır olma vaxtı ${time(order.eta)}</p>` : ''}
       <div class="order-lines">${orderLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
+      <div id="bill-panel"></div>
       ${typeof tableId === 'string' && /^[a-f0-9]{36}$/.test(tableId) ? `<a class="button" href="/m/${tableId}">Menyuya qayıt</a>` : ''}
       <p id="connection" class="muted" role="status"></p></section>`;
+    renderBill();
   }
   await refresh();
   let refreshing = false;
   setInterval(async () => {
-    if (document.hidden || refreshing || ['served', 'cancelled'].includes(order.status)) return;
+    if (document.hidden || refreshing || sendingBill || order.status === 'cancelled' || (order.status === 'served' && order.bill?.paid)) return;
     refreshing = true;
     try { await refresh(); }
     catch { document.querySelector('#connection').textContent = 'Son yeniləmə alınmadı. Yenidən yoxlanılır.'; }
@@ -229,14 +257,24 @@ async function admin() {
   }
   function render() {
     const waiting = current.orders.filter(order => order.status === 'new').length;
+    const bills = current.orders.filter(order => order.bill && !order.bill.paid && order.status !== 'cancelled');
     document.querySelector('#admin-tabs').innerHTML = Object.entries({
-      orders: `Sifarişlər${waiting ? ' · ' + waiting : ''}`, tables: 'Masalar', menu: 'Menyu'
+      orders: `Sifarişlər${waiting ? ' · ' + waiting : ''}`,
+      bills: `Hesablar${bills.length ? ' · ' + bills.length : ''}`, tables: 'Masalar', menu: 'Menyu'
     }).map(([id, name]) => `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}</button>`).join('');
     if (tab === 'orders') {
       const active = current.orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status));
       const history = current.orders.filter(order => !active.includes(order));
-      content.innerHTML = `<h2 class="section-title">Aktiv sifarişlər</h2><div class="grid">${active.map(orderCard).join('') || '<p class="muted">Hazırda aktiv sifariş yoxdur.</p>'}</div>
+      content.innerHTML = `${bills.length ? `<p class="note" role="status">${bills.length} hesab istəyi gözləyir.</p>` : ''}
+        <h2 class="section-title">Aktiv sifarişlər</h2><div class="grid">${active.map(orderCard).join('') || '<p class="muted">Hazırda aktiv sifariş yoxdur.</p>'}</div>
         ${history.length ? `<h2 class="section-title">Son tamamlanan sifarişlər</h2><div class="grid">${history.map(orderCard).join('')}</div>` : ''}`;
+    } else if (tab === 'bills') {
+      content.innerHTML = `<div class="grid">${bills.map(order => `<article class="panel">
+        <div class="row"><h2>${escape(order.table)}</h2><span class="status">${paymentLabel[order.bill.payment]}</span></div>
+        <p class="muted">#${order.id.slice(0, 6).toUpperCase()} · ${time(order.bill.requested)}</p>
+        <p><strong>${money(order.total)}</strong></p>
+        <form data-bill="${order.id}"><button type="submit" class="primary">Ödənildi</button></form>
+        </article>`).join('') || '<p class="muted">Gözləyən hesab istəyi yoxdur.</p>'}</div>`;
     } else if (tab === 'tables') {
       content.innerHTML = `<div class="grid">${editor('table')}${current.tables.map(table => `
         <article class="panel table-card"><div class="row"><h2>${escape(table.name)}</h2><span class="status">${table.active ? 'Aktiv' : 'Bağlı'}</span></div>
@@ -257,7 +295,9 @@ async function admin() {
     content.querySelectorAll('form').forEach(form => submit(form, async (data, button) => {
       updating = true;
       try {
-        if (form.dataset.order) {
+        if (form.dataset.bill) {
+          await api('admin/bill/' + form.dataset.bill, {});
+        } else if (form.dataset.order) {
           if (button.value === 'cancelled' && !confirm('Sifarişi ləğv etmək istəyirsiniz?')) return;
           await api('admin/order/' + form.dataset.order, { status: button.value, minutes: Number(data.get('minutes')) });
         } else {
@@ -303,11 +343,17 @@ async function admin() {
   };
   render();
   refreshTimer = setInterval(async () => {
-    if (document.hidden || tab !== 'orders' || updating || content.contains(document.activeElement)) return;
+    if (document.hidden || updating) return;
     try {
       const next = await api('admin');
-      if (tab !== 'orders' || updating || content.contains(document.activeElement)) return;
-      if (JSON.stringify(current.orders) !== JSON.stringify(next.orders)) { current = next; render(); }
+      if (updating || JSON.stringify(current.orders) === JSON.stringify(next.orders)) return;
+      if (['orders', 'bills'].includes(tab) && content.contains(document.activeElement)) return;
+      current = next;
+      if (['orders', 'bills'].includes(tab)) render();
+      else {
+        const count = current.orders.filter(order => order.bill && !order.bill.paid && order.status !== 'cancelled').length;
+        document.querySelector('[data-tab="bills"]').textContent = count ? 'Hesablar · ' + count : 'Hesablar';
+      }
     } catch (error) {
       if (error.status === 401) { stopAdmin(); adminLogin(); }
       else show('Panel yenilənmədi. Yenidən yoxlanılır.');

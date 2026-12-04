@@ -73,3 +73,5 @@ textarea{resize:vertical}
 .error .button{margin-top:1rem}
 #notice{position:fixed;bottom:calc(.75rem + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100% - 2rem);background:var(--ink);color:white;border-radius:13px;padding:.65rem 1rem;visibility:hidden;z-index:2}
 #notice.visible{visibility:visible}
+#bill-panel select{display:block;width:100%;margin-top:.25rem;border:1px solid var(--border);border-radius:9px;padding:.65rem .75rem;background:white;color:var(--ink);font:inherit;font-size:16px}
+#bill-panel .primary{margin-bottom:.6rem}
