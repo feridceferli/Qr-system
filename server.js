@@ -10,6 +10,7 @@ const token = () => crypto.randomBytes(18).toString('hex');
 const initial = {
   tables: [],
   orders: [],
+  reservations: [],
   menu: [
     { id: 'burger', name: 'Ev burgeri', category: 'Əsas yeməklər', description: 'Mal əti, çedar, turşu xiyar və ev sousu', price: 1250, minutes: 18, active: true },
     { id: 'pasta', name: 'Göbələkli pasta', category: 'Əsas yeməklər', description: 'Qaymaqlı göbələk sousu və parmezan', price: 1400, minutes: 20, active: true },
@@ -119,6 +120,27 @@ const clean = (value, max) => typeof value === 'string' ? value.trim().slice(0, 
 const statuses = { new: ['preparing', 'cancelled'], preparing: ['preparing', 'ready', 'cancelled'], ready: ['served'], served: [], cancelled: [] };
 const publicOrder = ({ requestId, tableId, ...order }) => order;
 
+const reservationLength = 2 * 60 * 60 * 1000;
+const dayLength = 24 * 60 * 60 * 1000;
+const bakuOffset = 4 * 60 * 60 * 1000;
+const bookingTableId = table => crypto.createHash('sha256').update('reservation:' + table.id).digest('hex');
+const dateInBaku = time => new Date(time + bakuOffset).toISOString().slice(0, 10);
+const liveReservation = booking => booking.status === 'confirmed' || booking.status === 'pending';
+const overlaps = (start, end, otherStart, otherEnd) => start < otherEnd && end > otherStart;
+function dayStart(date) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) fail(400, 'Tarixi seçin.');
+  const start = Date.parse(date + 'T00:00:00+04:00');
+  if (!Number.isFinite(start) || dateInBaku(start) !== date) fail(400, 'Tarix yanlışdır.');
+  return start;
+}
+function mobile(value) {
+  const number = clean(value, 40).replace(/[ ()-]/g, '');
+  if (/^0\d{9}$/.test(number)) return '+994' + number.slice(1);
+  if (/^994\d{9}$/.test(number)) return '+' + number;
+  if (/^\+[1-9]\d{7,14}$/.test(number) && (!number.startsWith('+994') || number.length === 13)) return number;
+  fail(400, 'Mobil nömrəni 050 123 45 67 və ya +994 50 123 45 67 formatında yazın.');
+}
+
 async function api(req, res, url) {
   const [, , route, id, extra] = url.pathname.split('/');
   const method = req.method;
@@ -136,6 +158,51 @@ async function api(req, res, url) {
     await payload(req);
     res.setHeader('Set-Cookie', authCookie('', 0));
     return { ok: true };
+  }
+  if (route === 'availability' && method === 'GET') {
+    const now = Date.now();
+    const today = dateInBaku(now);
+    const lastDay = dateInBaku(now + 30 * dayLength);
+    const date = url.searchParams.get('date') ?? today;
+    const start = dayStart(date);
+    if (date < today || date > lastDay) fail(400, 'Növbəti 30 gün üçün tarix seçin.');
+    return state(data => ({
+      date, today, lastDay, durationMinutes: reservationLength / 60000,
+      tables: data.tables.filter(table => table.active).map(table => ({
+        id: bookingTableId(table), name: table.name, occupiedUntil: table.occupiedUntil > now ? table.occupiedUntil : null,
+        reservedNow: date === today && (data.reservations ?? []).some(booking => booking.tableId === table.id
+          && booking.status === 'confirmed' && booking.start <= now && now < booking.end),
+        slots: (data.reservations ?? [])
+          .filter(booking => booking.tableId === table.id && liveReservation(booking) && booking.end > now
+            && overlaps(start, start + dayLength, booking.start, booking.end))
+          .sort((a, b) => a.start - b.start)
+          .map(({ start, end, status }) => ({ start, end, status }))
+      }))
+    }));
+  }
+  if (route === 'reservation' && method === 'POST') {
+    limited('reservation:' + ip, 20, 600000);
+    const body = await payload(req);
+    const date = dayStart(body.date);
+    if (typeof body.time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(body.time)) fail(400, 'Saatı seçin.');
+    const phone = mobile(body.phone);
+    if (typeof body.requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.requestId)) fail(400, 'Sorğunu yenidən göndərin.');
+    const start = Date.parse(body.date + 'T' + body.time + ':00+04:00');
+    const end = start + reservationLength;
+    return state(data => {
+      const bookings = data.reservations ??= [];
+      const table = data.tables.find(table => table.active && bookingTableId(table) === id);
+      if (!table) fail(404, 'Bu masa rezerv üçün açıq deyil.');
+      const previous = bookings.find(row => row.requestId === body.requestId && row.phone === phone && row.tableId === table.id && row.start === start);
+      if (previous) return { status: previous.status };
+      const now = Date.now();
+      if (start <= now || date > dayStart(dateInBaku(now + 30 * dayLength))) fail(400, 'Gələcək tarix və saat seçin.');
+      if (table.occupiedUntil > start || bookings.some(row => row.tableId === table.id && liveReservation(row)
+        && overlaps(start, end, row.start, row.end))) fail(409, 'Masa bu saatda məşğuldur. Başqa masa və ya saat seçin.');
+      if (bookings.filter(row => row.phone === phone && row.status === 'pending' && row.end > now).length >= 3) fail(429, 'Bu nömrə üçün gözləyən rezerv sorğularının limiti dolub.');
+      bookings.push({ id: token(), requestId: body.requestId, tableId: table.id, table: table.name, phone, start, end, status: 'pending' });
+      return { status: 'pending' };
+    }, true);
   }
   if (route === 'table' && method === 'GET') return state(data => {
     const table = data.tables.find(entry => entry.id === id && entry.active);
@@ -189,6 +256,7 @@ async function api(req, res, url) {
   if (route !== 'admin') fail(404, 'Səhifə tapılmadı.');
   if (!isAdmin(req)) fail(401, 'Panelə daxil olun.');
   if (method === 'GET' && !id) return state(data => ({ ...data,
+    reservations: (data.reservations ?? []).filter(row => row.end > Date.now()).sort((a, b) => a.start - b.start),
     menu: data.menu.map(displayMenuItem),
     orders: data.orders.filter((order, index) => index < 100 || ['new', 'preparing', 'ready'].includes(order.status)
       || (order.bill && !order.bill.paid && order.status !== 'cancelled')).map(publicOrder)
@@ -196,6 +264,25 @@ async function api(req, res, url) {
   if (method === 'POST') {
     const body = await payload(req, id === 'menu' ? Math.ceil(maxPhotoSize / 3) * 4 + 12000 : undefined);
     return state(data => {
+      if (id === 'occupancy') {
+        const table = data.tables.find(table => table.id === extra && table.active);
+        if (!table) fail(404, 'Aktiv masa tapılmadı.');
+        if (typeof body.occupied !== 'boolean') fail(400, 'Masanın vəziyyətini seçin.');
+        const now = Date.now();
+        const upcoming = (data.reservations ?? []).filter(row => row.tableId === table.id && liveReservation(row) && row.start > now);
+        table.occupiedUntil = body.occupied ? Math.min(now + reservationLength, ...upcoming.map(row => row.start)) : null;
+        return table;
+      }
+      if (id === 'reservation') {
+        const booking = (data.reservations ?? []).find(row => row.id === extra);
+        if (!booking) fail(404, 'Rezerv tapılmadı.');
+        if (booking.status === body.status && ['confirmed', 'cancelled'].includes(body.status)) return booking;
+        if (booking.end <= Date.now() || booking.status === 'cancelled'
+          || (body.status !== 'cancelled' && !(body.status === 'confirmed' && booking.status === 'pending'))) fail(409, 'Rezervin vəziyyəti dəyişib.');
+        if (body.status === 'confirmed' && !data.tables.some(table => table.id === booking.tableId && table.active)) fail(409, 'Bu masa aktiv deyil.');
+        booking.status = body.status;
+        return booking;
+      }
       if (id === 'table') {
         const name = clean(body.name, 40);
         const existing = data.tables.find(entry => entry.id === extra);
