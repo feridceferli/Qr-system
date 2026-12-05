@@ -288,11 +288,13 @@ async function admin() {
       <button class="primary" type="submit">Yadda saxla</button></form>`;
   }
   function render() {
+    const reservations = current.reservations.filter(booking => booking.status !== 'cancelled');
+    const pending = reservations.filter(booking => booking.status === 'pending').length;
     const waiting = current.orders.filter(order => order.status === 'new').length;
     const bills = current.orders.filter(order => order.bill && !order.bill.paid && order.status !== 'cancelled');
     document.querySelector('#admin-tabs').innerHTML = Object.entries({
       orders: `Sifarişlər${waiting ? ' · ' + waiting : ''}`,
-      bills: `Hesablar${bills.length ? ' · ' + bills.length : ''}`, tables: 'Masalar', menu: 'Menyu', payments: 'Ödəniş ayarları'
+      bills: `Hesablar${bills.length ? ' · ' + bills.length : ''}`, reservations: `Rezervlər${pending ? ' · ' + pending : ''}`, tables: 'Masalar', menu: 'Menyu', payments: 'Ödəniş ayarları'
     }).map(([id, name]) => `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}</button>`).join('');
     if (tab === 'orders') {
       const active = current.orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status));
@@ -316,6 +318,14 @@ async function admin() {
         <label class="check"><input type="checkbox" name="enabled" ${settings.enabled ? 'checked' : ''} ${settings.configured ? '' : 'disabled'}> Onlayn ödənişi aç</label>
         <button class="primary" type="submit" ${settings.configured ? '' : 'disabled'}>Yadda saxla</button>
       </form>`;
+    } else if (tab === 'reservations') {
+      content.innerHTML = `<div class="grid">${reservations.map(booking => `<article class="panel">
+        <div class="row"><h2>${escape(booking.table)}</h2><span class="status ${booking.status === 'pending' ? 'new' : ''}">${reservationStatus[booking.status]}</span></div>
+        <p>${reserveDate(booking.start)} · ${slotLabel(booking.start, booking.end)}</p>
+        <p><a class="button" href="tel:${escape(booking.phone)}">${escape(booking.phone)} · Zəng et</a></p>
+        <form class="row wrap" data-booking="${booking.id}">
+        ${booking.status === 'pending' ? '<button class="primary" type="submit" value="confirmed">Təsdiqlə</button>' : ''}
+        <button class="quiet danger" type="submit" value="cancelled">Ləğv et</button></form></article>`).join('') || '<p class="muted">Gözləyən və ya təsdiqlənmiş rezerv yoxdur.</p>'}</div>`;
     } else if (tab === 'tables') {
       content.innerHTML = `<div class="grid">${editor('table')}${current.tables.map(table => `
         <article class="panel table-card"><div class="row"><h2>${escape(table.name)}</h2><span class="status">${table.active ? 'Aktiv' : 'Bağlı'}</span></div>
@@ -323,7 +333,8 @@ async function admin() {
         <div class="row wrap"><a class="button" href="/qr/${table.id}.svg" download>QR yüklə</a>
         <button class="button" type="button" data-copy="${table.id}">NFC linkini kopyala</button>
         <a class="quiet" href="/m/${table.id}" target="_blank" rel="noopener">Menyunu aç</a>
-        <button class="quiet" type="button" data-edit="${table.id}">Redaktə et</button></div></article>`).join('')}</div>`;
+        <button class="quiet" type="button" data-edit="${table.id}">Redaktə et</button></div>
+        ${table.active ? `<form data-occupancy="${table.id}"><button class="button" type="submit" value="${table.occupiedUntil > Date.now() ? 'free' : 'occupied'}">${table.occupiedUntil > Date.now() ? 'Boş kimi qeyd et' : 'Dolu kimi qeyd et'}</button></form>` : ''}</article>`).join('')}</div>`;
       if (expanded) content.insertAdjacentHTML('afterbegin', editor('table', current.tables.find(item => item.id === expanded)));
     } else {
       content.innerHTML = `<div class="grid">${editor('menu')}${current.menu.map(item => `
@@ -338,6 +349,10 @@ async function admin() {
       try {
         if (form.hasAttribute('data-payment-settings')) {
           await api('admin/payment-settings', { enabled: data.has('enabled') });
+        } else if (form.dataset.booking) {
+          await api('admin/reservation/' + form.dataset.booking, { status: button.value });
+        } else if (form.dataset.occupancy) {
+          await api('admin/occupancy/' + form.dataset.occupancy, { occupied: button.value === 'occupied' });
         } else if (form.dataset.bill) {
           await api('admin/bill/' + form.dataset.bill, {});
         } else if (form.dataset.order) {
@@ -389,13 +404,17 @@ async function admin() {
     if (document.hidden || updating) return;
     try {
       const next = await api('admin');
-      if (updating || JSON.stringify(current.orders) === JSON.stringify(next.orders)) return;
-      if (['orders', 'bills'].includes(tab) && content.contains(document.activeElement)) return;
+      if (updating) return;
+      if (JSON.stringify([current.orders, current.reservations, current.tables]) === JSON.stringify([next.orders, next.reservations, next.tables])) return;
+      const liveTab = ['orders', 'bills', 'reservations'].includes(tab);
+      if (liveTab && content.contains(document.activeElement)) return;
       current = next;
-      if (['orders', 'bills'].includes(tab)) render();
+      if (liveTab) render();
       else {
         const count = current.orders.filter(order => order.bill && !order.bill.paid && order.status !== 'cancelled').length;
         document.querySelector('[data-tab="bills"]').textContent = count ? 'Hesablar · ' + count : 'Hesablar';
+        const pending = current.reservations.filter(booking => booking.status === 'pending').length;
+        document.querySelector('[data-tab="reservations"]').textContent = pending ? 'Rezervlər · ' + pending : 'Rezervlər';
       }
     } catch (error) {
       if (error.status === 401) { stopAdmin(); adminLogin(); }
@@ -404,14 +423,100 @@ async function admin() {
   }, 4000);
 }
 
+const reservationStatus = { pending: 'Təsdiq gözləyir', confirmed: 'Rezerv olunub', cancelled: 'Ləğv edilib' };
+const reserveDate = value => new Intl.DateTimeFormat('az-AZ', {
+  timeZone: 'Asia/Baku', month: 'long', day: 'numeric'
+}).format(value);
+const slotLabel = (start, end) => time(start) + '–' + (reserveDate(start) === reserveDate(end) ? '' : reserveDate(end) + ' ') + time(end);
+
+async function reservationsHome() {
+  let schedule = await api('availability');
+  header.innerHTML = '<a class="quiet" href="/admin">İşçi girişi</a>';
+  app.innerHTML = `<section class="hero home"><h1>Masa Menyu</h1>
+    <p>Boş masa seç və rezerv sorğusu göndər. Restoran təsdiq üçün sənə zəng edəcək.</p></section>
+    <section aria-labelledby="tables-heading" class="reservation-section">
+      <div class="row wrap"><h2 id="tables-heading">Masalar</h2><label>Rezerv tarixi
+      <input type="date" id="booking-date" min="${schedule.today}" max="${schedule.lastDay}" value="${schedule.date}" required></label></div>
+      <p class="muted">Hər rezerv ${schedule.durationMinutes} dəqiqəlikdir. Saatlar Bakı vaxtı ilə göstərilir.</p>
+      <div id="table-availability" class="grid"></div>
+      <section id="booking-panel" hidden></section>
+    </section>
+    <section class="panel install"><h2>iPhone-a əlavə et</h2><p>Safari-də Paylaş menyusundan <strong>Ana ekrana əlavə et</strong> seçin və <strong>Veb tətbiq kimi aç</strong> seçimini aktiv edin.</p></section>`;
+  const grid = document.querySelector('#table-availability');
+  const panel = document.querySelector('#booking-panel');
+  const dateInput = document.querySelector('#booking-date');
+  function drawTables() {
+    const now = Date.now();
+    grid.innerHTML = schedule.tables.map(table => {
+      const occupied = schedule.date === schedule.today && table.occupiedUntil > now;
+      const reserved = table.reservedNow;
+      return `<article class="panel"><div class="row"><h3>${escape(table.name)}</h3>
+        <span class="status ${occupied || reserved ? 'new' : ''}">${occupied ? 'Dolu' : reserved ? 'Rezerv olunub' : schedule.date === schedule.today ? 'Hazırda boş' : 'Rezervə açıq'}</span></div>
+        ${occupied ? `<p class="muted">Təxmini boşalma vaxtı ${time(table.occupiedUntil)}</p>` : ''}
+        ${table.slots.length ? `<ul class="reservation-slots">${table.slots.map(slot => `<li><strong>${slotLabel(slot.start, slot.end)}</strong> · ${reservationStatus[slot.status]}</li>`).join('')}</ul>` : '<p class="muted">Bu tarixə rezerv yoxdur.</p>'}
+        <button class="button reserve-button" data-reserve="${table.id}" type="button">Saat seç və rezerv et</button>
+      </article>`;
+    }).join('') || '<p class="muted">Hazırda rezerv üçün masa açılmayıb.</p>';
+  }
+  async function refreshDate() {
+    const selected = dateInput.value;
+    const next = await api('availability?date=' + encodeURIComponent(selected));
+    if (selected !== dateInput.value) return;
+    schedule = next;
+    drawTables();
+  }
+  dateInput.onchange = async () => {
+    panel.hidden = true;
+    if (!dateInput.reportValidity()) return;
+    grid.setAttribute('inert', '');
+    try { await refreshDate(); }
+    catch (error) { grid.textContent = 'Masalar yüklənmədi.'; show(error.message); }
+    finally { grid.removeAttribute('inert'); }
+  };
+  grid.onclick = event => {
+    const id = event.target.closest('[data-reserve]')?.dataset.reserve;
+    const table = schedule.tables.find(entry => entry.id === id);
+    if (!table || schedule.date !== dateInput.value) return;
+    panel.hidden = false;
+    panel.innerHTML = `<form class="panel editor">
+      <h2>${escape(table.name)} üçün rezerv</h2><p class="muted">${reserveDate(Date.parse(schedule.date + 'T12:00:00+04:00'))}</p>
+      <label>Saat<input type="time" name="time" required></label>
+      <label>Mobil nömrə<input type="tel" name="phone" autocomplete="tel" placeholder="050 123 45 67" maxlength="40" required></label>
+      <div class="row wrap"><button type="submit" class="primary">Rezerv sorğusu göndər</button>
+      <button type="button" class="quiet" data-close>Bağla</button></div></form>`;
+    const form = panel.querySelector('form');
+    const date = schedule.date;
+    const requestId = crypto.randomUUID();
+    form.querySelector('[data-close]').onclick = () => { panel.hidden = true; event.target.focus(); };
+    form.elements.time.focus();
+    submit(form, async data => {
+      await api('reservation/' + table.id, { date, requestId, time: data.get('time'), phone: data.get('phone') });
+      if (panel.contains(form)) {
+        panel.innerHTML = '<p class="panel" role="status">Sorğu göndərildi. Restoran rezervi dəqiqləşdirmək üçün sənə zəng edəcək.</p>';
+      }
+      try { await refreshDate(); } catch {}
+    });
+  };
+  drawTables();
+  setInterval(async () => {
+    if (document.hidden || panel.querySelector('form') && !panel.hidden || grid.contains(document.activeElement) || !dateInput.validity.valid) return;
+    try {
+      const date = dateInput.value;
+      const next = await api('availability?date=' + encodeURIComponent(date));
+      if (date === dateInput.value && JSON.stringify(next) !== JSON.stringify(schedule)) {
+        schedule = next;
+        drawTables();
+      }
+    } catch {}
+  }, 20000);
+}
+
 async function start() {
   const [, route, id] = location.pathname.split('/');
   if (route === 'admin') return admin();
   if (route === 'm') return menu(id);
   if (route === 'sifarish') return tracking(id);
-  header.innerHTML = '<a class="quiet" href="/admin">İşçi girişi</a>';
-  app.innerHTML = `<section class="hero home"><h1>Masa Menyu</h1><p>Menyunu açmaq və sifariş vermək üçün masanızdakı QR kodu oxudun və ya telefonu NFC etiketinə yaxınlaşdırın.</p></section>
-    <section class="panel install"><h2>iPhone-a əlavə et</h2><p>Safari-də Paylaş menyusundan <strong>Ana ekrana əlavə et</strong> seçin və <strong>Veb tətbiq kimi aç</strong> seçimini aktiv edin.</p></section>`;
+  return reservationsHome();
 }
 start().catch(error => {
   app.innerHTML = `<section class="panel error"><h1>Səhifə açıla bilmədi</h1><p>${escape(error.message)}</p><a class="button" href="/">Ana səhifə</a></section>`;

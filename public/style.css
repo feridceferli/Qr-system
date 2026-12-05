@@ -77,3 +77,9 @@ textarea{resize:vertical}
 #bill-panel .primary{margin-bottom:.6rem}
 .payment-frame{display:block;width:100%;min-height:400px;border:1px solid var(--border);border-radius:12px;background:white}
 [data-payment-settings] code{overflow-wrap:anywhere}
+.reservation-section{margin-bottom:1.5rem}
+.reservation-section>.grid{margin-top:1rem}
+.reservation-section h3{margin:0;font:600 1.35rem Georgia,serif}
+.reservation-slots{margin:.65rem 0;padding-left:1.25rem;color:var(--muted);font-size:.9rem}
+.reserve-button{margin-top:.7rem}
+#booking-panel{max-width:44rem;margin:1rem 0}
