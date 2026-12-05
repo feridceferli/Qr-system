@@ -88,7 +88,7 @@ function feeLines(order) {
 }
 
 async function menu(tableId) {
-  let table = await api('table/' + tableId);
+  let table = await api(tableId ? 'table/' + tableId : 'menu');
   const cart = new Map();
   const categories = () => [...new Set(table.menu.map(item => item.category))];
   let category = '';
@@ -98,7 +98,7 @@ async function menu(tableId) {
   if (typeof lastOrder === 'string' && /^[a-f0-9]{36}$/.test(lastOrder)) header.innerHTML = `<a class="quiet" href="/sifarish/${lastOrder}">Son sifarişim</a>`;
   app.innerHTML = `<section class="hero">
     <span class="eyebrow"><i></i> ${escape(table.name)}</span>
-    <h1>Menyu</h1><p>Sevdiyiniz yeməkləri seçin, sifarişinizi birbaşa mətbəxə göndərin.</p>
+    <h1>Menyu</h1><p>${tableId ? 'Sevdiyiniz yeməkləri seçin, sifarişinizi birbaşa mətbəxə göndərin.' : 'Sifariş vermək üçün masanızdakı QR kodu oxudun.'}</p>
     <p id="menu-service-fee"></p></section><nav id="categories" class="tabs" aria-label="Menyu kateqoriyaları"></nav>
     <section id="products" class="products"></section>
     <section id="basket" class="basket" hidden></section>`;
@@ -112,8 +112,8 @@ async function menu(tableId) {
       ${item.description && !item.ingredients ? `<p>${escape(item.description)}</p>` : ''}
       ${ingredientsLine(item)}</div>
       <div class="product-bottom"><strong>${money(item.price)}</strong>
-      <div class="stepper">${cart.has(item.id) ? `<button type="button" data-item="${item.id}" data-delta="-1" aria-label="${escape(item.name)} sayını azalt">−</button><output>${cart.get(item.id)}</output>` : ''}
-      <button type="button" data-item="${item.id}" data-delta="1" aria-label="${escape(item.name)} əlavə et" ${cart.get(item.id) === 20 ? 'disabled' : ''}>+</button></div></div>
+      ${tableId ? `<div class="stepper">${cart.has(item.id) ? `<button type="button" data-item="${item.id}" data-delta="-1" aria-label="${escape(item.name)} sayını azalt">−</button><output>${cart.get(item.id)}</output>` : ''}
+      <button type="button" data-item="${item.id}" data-delta="1" aria-label="${escape(item.name)} əlavə et" ${cart.get(item.id) === 20 ? 'disabled' : ''}>+</button></div>` : ''}</div>
       </article>`).join('') || '<p>Menyu hazırda boşdur.</p>';
     const basket = document.querySelector('#basket');
     basket.hidden = !cart.size;
@@ -177,12 +177,46 @@ function paymentBreakdown(order, tip) {
   </div>`;
 }
 
+function showPaymentThanks(menuPath) {
+  app.innerHTML = `<section class="thanks" aria-labelledby="thanks-title">
+    <div class="thanks-confetti" aria-hidden="true"></div>
+    <div class="panel thanks-card"><span class="status">Hesab ödənildi</span>
+      <h1 id="thanks-title" tabindex="-1">Bizi seçdiyiniz üçün təşəkkürlər</h1>
+      <p>Menyu bir neçə saniyəyə açılacaq.</p>
+      <a class="primary" href="${menuPath}">Menyuya qayıt</a>
+    </div>
+  </section>`;
+  app.querySelector('#thanks-title').focus({ preventScroll: true });
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches && typeof Element.prototype.animate === 'function') {
+    const confetti = app.querySelector('.thanks-confetti');
+    const colors = ['#dfab45', '#a33f28', '#368066', '#f2c780', '#326987', '#d78380'];
+    for (let index = 0; index < 48; index++) {
+      const piece = document.createElement('span');
+      piece.style.backgroundColor = colors[index % colors.length];
+      confetti.append(piece);
+      const angle = Math.random() * 2 * Math.PI;
+      const distance = 90 + Math.random() * Math.min(innerWidth * 0.55, 380);
+      const x = Math.cos(angle) * distance;
+      const y = Math.sin(angle) * distance;
+      const rotation = Math.round(Math.random() * 900 - 450);
+      piece.animate([
+        { transform: 'translate(0, 0) rotate(0deg)', opacity: 0 },
+        { transform: `translate(${x}px, ${y}px) rotate(${rotation}deg)`, opacity: 1, offset: 0.45 },
+        { transform: `translate(${x * 1.2}px, ${y + 270}px) rotate(${rotation * 2}deg)`, opacity: 0 }
+      ], { duration: 1300 + Math.random() * 650, delay: Math.random() * 200, easing: 'ease-out', fill: 'both' });
+    }
+  }
+  setTimeout(() => location.replace(menuPath), 4000);
+}
+
 async function tracking(id) {
   let order;
   let sendingBill = false;
   let selectedTip = '0';
   let customTip = '';
   const tableId = storage.get('table:' + id);
+  const menuPath = typeof tableId === 'string' && /^[a-f0-9]{36}$/.test(tableId) ? '/m/' + tableId : '/menyu';
+  let celebrating = false;
   function renderBill() {
     const panel = document.querySelector('#bill-panel');
     if (!panel) return;
@@ -249,7 +283,14 @@ async function tracking(id) {
   }
   async function refresh() {
     const next = await api('order/' + id);
-    if (sendingBill) return;
+    if (sendingBill || celebrating) return;
+    const thanksKey = 'thanks:' + id;
+    if (next.checkoutComplete && !storage.get(thanksKey)) {
+      celebrating = true;
+      storage.set(thanksKey, true);
+      showPaymentThanks(menuPath);
+      return;
+    }
     if (!next.bill?.paid && document.querySelector('.payment-frame')) return;
     if (next.status === order?.status && JSON.stringify(next.bill) === JSON.stringify(order?.bill)
       && next.onlinePaymentAvailable === order?.onlinePaymentAvailable
@@ -262,14 +303,14 @@ async function tracking(id) {
       ${['new', 'preparing'].includes(order.status) ? `<p class="muted">Təxmini hazır olma vaxtı ${time(order.eta)}</p>` : ''}
       <div class="order-lines">${orderLines(order)}${feeLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
       ${order.status === 'served' ? '<section id="bill-panel" class="checkout"></section>' : ''}
-      ${typeof tableId === 'string' && /^[a-f0-9]{36}$/.test(tableId) ? `<a class="button" href="/m/${tableId}">Menyuya qayıt</a>` : ''}
+      <a class="button" href="${menuPath}">Menyuya qayıt</a>
       <p id="connection" class="muted" role="status"></p></section>`;
     renderBill();
   }
   await refresh();
   let refreshing = false;
   setInterval(async () => {
-    if (document.hidden || refreshing || sendingBill || order.status === 'cancelled' || (order.status === 'served' && order.bill?.paid)) return;
+    if (document.hidden || refreshing || sendingBill || celebrating || order.status === 'cancelled' || order.checkoutComplete) return;
     refreshing = true;
     try { await refresh(); }
     catch { document.querySelector('#connection').textContent = 'Son yeniləmə alınmadı. Yenidən yoxlanılır.'; }
@@ -697,6 +738,7 @@ async function start() {
   if (route === 'kassa') return staff('cashier');
   if (route === 'metbex') return staff('kitchen');
   if (route === 'm') return menu(id);
+  if (route === 'menyu') return menu();
   if (route === 'sifarish') return tracking(id);
   return reservationsHome();
 }

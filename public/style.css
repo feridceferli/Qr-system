@@ -100,3 +100,10 @@ textarea{resize:vertical}
 .report tbody tr:last-child>*{border-bottom:0}
 .visit{margin-top:.85rem;border-top:1px solid var(--border);padding-top:.5rem}
 .visit ul,#staff-content ul{padding-left:1.3rem}
+.thanks{min-height:calc(100svh - 7rem);display:grid;place-items:center;padding:1.5rem 0;text-align:center}
+.thanks-card{position:relative;max-width:39rem;padding:clamp(1.5rem,6vw,3rem);overflow-wrap:anywhere}
+.thanks-card h1{font-size:clamp(2.1rem,7vw,4.3rem);margin:1rem 0;outline:none}
+.thanks-card p{margin:.7rem auto 1.1rem;color:var(--muted)}
+.thanks-confetti{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:3}
+.thanks-confetti span{position:absolute;top:48%;left:50%;width:8px;height:12px;border-radius:2px}
+.thanks-confetti span:nth-child(3n){width:9px;height:9px;border-radius:50%}
