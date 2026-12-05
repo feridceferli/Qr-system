@@ -92,3 +92,11 @@ textarea{resize:vertical}
 .tip-options label{font-size:.85rem;display:inline-flex;align-items:center;gap:.35rem;border:1px solid var(--border);border-radius:2rem;margin:0;padding:.45rem .7rem;cursor:pointer}
 .tip-options input{margin:0;accent-color:var(--ink)}
 .payment-actions{display:grid;gap:.5rem;margin-top:.8rem}
+.report{margin-bottom:1rem}
+.table-scroll{overflow-x:auto;margin-top:.7rem}
+.report table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap}
+.report th,.report td{border-bottom:1px solid var(--border);padding:.55rem .65rem}
+.report th:first-child{text-align:left}
+.report tbody tr:last-child>*{border-bottom:0}
+.visit{margin-top:.85rem;border-top:1px solid var(--border);padding-top:.5rem}
+.visit ul,#staff-content ul{padding-left:1.3rem}

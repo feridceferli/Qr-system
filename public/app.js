@@ -276,14 +276,122 @@ async function tracking(id) {
     finally { refreshing = false; }
   }, 4000);
 }
-function adminLogin() {
+const staffLabels = { admin: 'İdarəetmə', cashier: 'Kassa', kitchen: 'Mətbəx' };
+function reportTable(title, columns, rows) {
+  return `<section class="panel report"><h2>${title}</h2><div class="table-scroll"><table>
+    <thead><tr><th scope="col">Göstərici</th>${columns.map(c => `<th scope="col">${c}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(([name, ...values]) => `<tr><th scope="row">${name}</th>${values.map(value => `<td>${value}</td>`).join('')}</tr>`).join('')}</tbody>
+  </table></div></section>`;
+}
+const reportFields = [
+  ['receipts', 'Ödənilmiş hesab sayı'], ['sales', 'Məhsullar'], ['fees', 'Xidmət haqqı'], ['tips', 'Bəxşiş'], ['total', 'Cəmi daxilolma']
+];
+function reportingRows(periods, compare = false) {
+  return [...reportFields, ...Object.entries(paymentLabel).map(([key, name]) => ['method:' + key, name])].map(([key, name]) => {
+    const values = periods.map(period => key.startsWith('method:') ? period.methods[key.slice(7)] ?? 0 : period[key]);
+    if (compare) values.push(values[0] - values[1]);
+    return [name, ...values.map(value => key === 'receipts' ? value : money(value))];
+  });
+}
+function monthLabel(value) {
+  return new Intl.DateTimeFormat('az-AZ', { timeZone: 'Asia/Baku', month: 'long', year: 'numeric' }).format(value);
+}
+
+async function staff(role) {
+  const endpoint = 'admin?panel=' + role;
+  let dashboard;
+  try { dashboard = await api(endpoint); }
+  catch (error) { if ([401, 403].includes(error.status)) return adminLogin(role); throw error; }
+  let busy = false;
+  let polling = false;
+  header.innerHTML = '<button class="quiet" id="logout" type="button">Çıxış</button>';
+  header.querySelector('button').onclick = async () => {
+    try { await api('logout', {}); clearInterval(timer); adminLogin(role); }
+    catch (error) { show(error.message); }
+  };
+  const cashier = role === 'cashier';
+  app.innerHTML = `<section class="hero compact"><h1>${staffLabels[role]}</h1></section><div id="staff-content"></div>`;
+  const content = document.querySelector('#staff-content');
+  function orderCard(order) {
+    const count = order.items.map(item => `<li>${item.quantity} × ${escape(item.name)}</li>`).join('');
+    const kitchenActions = order.status === 'ready' ? '' : `<label>Dəqiqə<input name="minutes" type="number" min="1" max="240" value="${Math.max(1, remaining(order))}" required></label>
+      <button class="primary" value="preparing">${order.status === 'new' ? 'Qəbul et' : 'Vaxtı yenilə'}</button>
+      ${order.status === 'preparing' ? '<button class="button" value="ready" formnovalidate>Hazırdır</button>' : ''}`;
+    const cashierActions = order.status === 'ready' ? '<button class="primary" value="served">Təqdim edildi</button>'
+      : ['new', 'preparing'].includes(order.status) ? '<button class="quiet danger" value="cancelled">Ləğv et</button>' : '';
+    const bill = order.bill;
+    const cashAction = cashier && order.status === 'served' && !bill?.paid && (!bill || ['cash', 'pos'].includes(bill.payment))
+      ? `<form data-settle="${order.id}"><button class="primary">${bill ? 'Ödənildi' : 'Nağd ödənişi qeyd et'}</button></form>` : '';
+    return `<article class="panel"><div class="row"><h3>${escape(order.table)}</h3>${status(order)}</div>
+      <p class="muted">#${order.id.slice(0, 6).toUpperCase()} · ${time(order.created)}</p>
+      <ul>${count}</ul>${order.note ? `<p class="note">${escape(order.note)}</p>` : ''}
+      ${cashier ? paymentBreakdown(order, bill?.tip ?? 0) : ''}
+      ${bill ? `<p class="muted">${paymentLabel[bill.payment]} · ${bill.paid ? 'Ödənilib' : 'Ödəniş gözləyir'}</p>` : ''}
+      <form data-order="${order.id}">${cashier ? cashierActions : kitchenActions}</form>${cashAction}</article>`;
+  }
+  function tableCard(table) {
+    const visits = dashboard.visits.filter(visit => visit.tableId === table.id);
+    const active = visits.find(visit => !visit.closed);
+    return `<article class="panel"><div class="row"><h3>${escape(table.name)}</h3>
+      <span class="status">${active ? 'Açıq' : 'Bağlı'}</span></div>
+      <p>Bu gün açılıb · <strong>${visits.filter(visit => visit.today).length} dəfə</strong></p>
+      ${active || table.active ? `<form data-table="${table.id}" data-visit="${active?.id ?? ''}">
+        <button class="button" value="${active ? 'close' : 'open'}">${active ? 'Masanı bağla' : 'Masanı aç'}</button></form>` : ''}
+      ${visits.map(visit => `<section class="visit"><p><strong>${visit.today ? '' : reserveDate(visit.opened) + ' · '}${time(visit.opened)}${visit.closed ? '–' + time(visit.closed) : ' · davam edir'}</strong></p>
+        <p>${visit.closed ? 'Çıxışda ödənilib' : 'Ödənilib'} · <strong>${money(visit.receipts.reduce((sum, receipt) => sum + receipt.amount, 0))}</strong></p>
+        ${visit.unpaid ? `<p class="muted">${visit.unpaid} ödənilməmiş sifariş</p>` : ''}
+        ${visit.receipts.length ? `<ul>${visit.receipts.map(receipt => `<li>#${receipt.number} · ${time(receipt.paid)} · ${paymentLabel[receipt.payment]} · ${money(receipt.amount)}</li>`).join('')}</ul>` : ''}</section>`).join('')}
+      </article>`;
+  }
+  function render() {
+    const orders = dashboard.orders.filter(order => !['served','cancelled'].includes(order.status) || (cashier && order.status === 'served' && !order.bill?.paid));
+    const tables = cashier ? dashboard.tables.filter(table => table.active || dashboard.visits.some(visit => visit.tableId === table.id)) : [];
+    content.innerHTML = `${cashier ? `
+      ${reportTable('Gəlir', ['Bu gün', 'Bu həftə', 'Bu ay'], reportingRows([dashboard.report.today, dashboard.report.week, dashboard.report.month]))}
+      <h2 class="section-title">Masa oturuşları</h2><div class="grid">${tables.map(tableCard).join('') || '<p>Aktiv masa yoxdur.</p>'}</div>` : ''}
+      <h2 class="section-title">${cashier ? 'Açıq sifariş və hesablar' : 'Mətbəx sifarişləri'}</h2>
+      <div class="grid">${orders.map(orderCard).join('') || '<p>Gözləyən sifariş yoxdur.</p>'}</div>`;
+    content.querySelectorAll('form').forEach(form => submit(form, async (data, button) => {
+      if (busy) return;
+      busy = true;
+      try {
+        if (form.dataset.table) {
+          await api('admin/visit/' + form.dataset.table, { action: button.value, visitId: form.dataset.visit });
+        } else if (form.dataset.settle) {
+          if (!confirm('Ödənişin alındığını təsdiqləyirsən?')) return;
+          await api('admin/bill/' + form.dataset.settle, { payment: 'cash' });
+        } else {
+          if (button.value === 'cancelled' && !confirm('Sifarişi ləğv etmək istəyirsiniz?')) return;
+          await api('admin/order/' + form.dataset.order, { status: button.value, minutes: Number(data.get('minutes')) });
+        }
+        dashboard = await api(endpoint);
+        render();
+        show('Yadda saxlanıldı.');
+      } finally { busy = false; }
+    }));
+  }
+  render();
+  const timer = setInterval(async () => {
+    if (document.hidden || busy || polling) return;
+    polling = true;
+    try {
+      const next = await api(endpoint);
+      if (!busy && !content.contains(document.activeElement) && JSON.stringify(dashboard) !== JSON.stringify(next)) { dashboard = next; render(); }
+    } catch (error) {
+      if ([401,403].includes(error.status)) { clearInterval(timer); adminLogin(role); }
+    } finally { polling = false; }
+  }, 4000);
+}
+
+function adminLogin(role = 'admin') {
   header.innerHTML = '';
-  app.innerHTML = `<section class="hero compact"><span class="eyebrow"><i></i> İşçi girişi</span><h1>İdarəetmə</h1></section>
-    <form class="panel login"><label>Admin şifrəsi<input name="password" type="password" autocomplete="current-password" required></label>
+  app.innerHTML = `<section class="hero compact"><span class="eyebrow"><i></i> İşçi girişi</span><h1>${staffLabels[role]}</h1></section>
+    <form class="panel login"><label>Giriş şifrəsi<input name="password" type="password" autocomplete="current-password" required></label>
     <button class="primary" type="submit">Daxil ol</button></form>`;
   submit(app.querySelector('form'), async data => {
-    await api('login', { password: data.get('password') });
-    await admin();
+    await api('login', { role, password: data.get('password') });
+    if (role === 'admin') await admin();
+    else await staff(role);
   });
 }
 let stopAdmin;
@@ -344,7 +452,7 @@ async function admin() {
     const bills = current.orders.filter(order => order.bill && !order.bill.paid && order.status !== 'cancelled');
     document.querySelector('#admin-tabs').innerHTML = Object.entries({
       orders: `Sifarişlər${waiting ? ' · ' + waiting : ''}`,
-      bills: `Hesablar${bills.length ? ' · ' + bills.length : ''}`, reservations: `Rezervlər${pending ? ' · ' + pending : ''}`, tables: 'Masalar', menu: 'Menyu', payments: 'Ödəniş ayarları'
+      bills: `Hesablar${bills.length ? ' · ' + bills.length : ''}`, reservations: `Rezervlər${pending ? ' · ' + pending : ''}`, tables: 'Masalar', menu: 'Menyu', payments: 'Ödəniş ayarları', reports: 'Hesabatlar', staff: 'İşçi girişləri'
     }).map(([id, name]) => `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}</button>`).join('');
     if (tab === 'orders') {
       const active = current.orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status));
@@ -359,6 +467,16 @@ async function admin() {
         ${paymentBreakdown(order, order.bill.tip ?? 0)}
         ${['online', 'card'].includes(order.bill.payment) ? '<p class="muted">Epoint təsdiqi gözlənilir.</p>' : `<form data-bill="${order.id}"><button type="submit" class="primary">Ödənildi</button></form>`}
         </article>`).join('') || '<p class="muted">Gözləyən hesab istəyi yoxdur.</p>'}</div>`;
+    } else if (tab === 'reports') {
+      const { month, lastMonth, monthStart, lastMonthStart } = current.report;
+      content.innerHTML = reportTable('Aylar üzrə gəlir müqayisəsi',
+        [monthLabel(monthStart) + ' · bu günədək', monthLabel(lastMonthStart), 'Fərq'], reportingRows([month, lastMonth], true));
+    } else if (tab === 'staff') {
+      content.innerHTML = `<div class="grid">${[['cashier','/kassa'],['kitchen','/metbex']].map(([role, path]) => `<form class="panel editor" data-staff-role="${role}">
+        <h2>${staffLabels[role]}</h2><p class="muted">${current.staffConfigured[role] ? 'Giriş şifrəsi qurulub.' : 'İşçi girişi üçün şifrə təyin et.'}</p>
+        <a class="button" href="${path}">Paneli aç</a>
+        <label>Yeni giriş şifrəsi<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+        <button class="primary" type="submit">Şifrəni yadda saxla</button></form>`).join('')}</div>`;
     } else if (tab === 'payments') {
       const settings = current.paymentSettings;
       content.innerHTML = `<form class="panel editor" data-service-fee>
@@ -403,7 +521,9 @@ async function admin() {
     content.querySelectorAll('form').forEach(form => submit(form, async (data, button) => {
       updating = true;
       try {
-        if (form.hasAttribute('data-service-fee')) {
+        if (form.dataset.staffRole) {
+          await api('admin/staff-credentials', { role: form.dataset.staffRole, password: data.get('password') });
+        } else if (form.hasAttribute('data-service-fee')) {
           await api('admin/service-fee', { basisPoints: Math.round(Number(data.get('percentage')) * 100) });
         } else if (form.hasAttribute('data-payment-settings')) {
           await api('admin/payment-settings', { enabled: data.has('enabled') });
@@ -464,7 +584,7 @@ async function admin() {
       const next = await api('admin');
       if (updating) return;
       if (JSON.stringify([current.orders, current.reservations, current.tables]) === JSON.stringify([next.orders, next.reservations, next.tables])) return;
-      const liveTab = ['orders', 'bills', 'reservations'].includes(tab);
+      const liveTab = ['orders', 'bills', 'reservations', 'reports'].includes(tab);
       if (liveTab && content.contains(document.activeElement)) return;
       current = next;
       if (liveTab) render();
@@ -506,11 +626,11 @@ async function reservationsHome() {
   function drawTables() {
     const now = Date.now();
     grid.innerHTML = schedule.tables.map(table => {
-      const occupied = schedule.date === schedule.today && table.occupiedUntil > now;
+      const occupied = schedule.date === schedule.today && (table.occupiedNow || table.occupiedUntil > now);
       const reserved = table.reservedNow;
       return `<article class="panel"><div class="row"><h3>${escape(table.name)}</h3>
         <span class="status ${occupied || reserved ? 'new' : ''}">${occupied ? 'Dolu' : reserved ? 'Rezerv olunub' : schedule.date === schedule.today ? 'Hazırda boş' : 'Rezervə açıq'}</span></div>
-        ${occupied ? `<p class="muted">Təxmini boşalma vaxtı ${time(table.occupiedUntil)}</p>` : ''}
+        ${occupied && table.occupiedUntil ? `<p class="muted">Təxmini boşalma vaxtı ${time(table.occupiedUntil)}</p>` : ''}
         ${table.slots.length ? `<ul class="reservation-slots">${table.slots.map(slot => `<li><strong>${slotLabel(slot.start, slot.end)}</strong> · ${reservationStatus[slot.status]}</li>`).join('')}</ul>` : '<p class="muted">Bu tarixə rezerv yoxdur.</p>'}
         <button class="button reserve-button" data-reserve="${table.id}" type="button">Saat seç və rezerv et</button>
       </article>`;
@@ -572,6 +692,8 @@ async function reservationsHome() {
 async function start() {
   const [, route, id] = location.pathname.split('/');
   if (route === 'admin') return admin();
+  if (route === 'kassa') return staff('cashier');
+  if (route === 'metbex') return staff('kitchen');
   if (route === 'm') return menu(id);
   if (route === 'sifarish') return tracking(id);
   return reservationsHome();

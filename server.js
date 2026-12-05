@@ -107,9 +107,21 @@ function limited(key, max, interval) {
   limits.set(key, record);
   if (++record.count > max) fail(429, 'Çox sayda cəhd. Bir az sonra yenidən yoxlayın.');
 }
-function isAdmin(req) {
-  const match = /(?:^|; )admin=(\d+)\.([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '');
-  return match && Number(match[1]) > Date.now() && same(sign(match[1]), match[2]);
+const staffRoles = ['cashier', 'kitchen'];
+const staffVersion = credential => credential?.hash || '';
+const derivePassword = (value, salt) => new Promise((resolve, reject) => {
+  crypto.scrypt(value, salt, 32, (error, key) => error ? reject(error) : resolve(key.toString('hex')));
+});
+async function authenticatedRole(req) {
+  const cookie = req.headers.cookie || '';
+  const legacy = /(?:^|; )admin=(\d+)\.([a-f0-9]{64})(?:;|$)/.exec(cookie);
+  if (legacy && Number(legacy[1]) > Date.now() && same(sign(legacy[1]), legacy[2])) return 'admin';
+  const match = /(?:^|; )admin=(admin|cashier|kitchen)\.(\d+)\.([a-f0-9]{64})(?:;|$)/.exec(cookie);
+  if (!match || Number(match[2]) <= Date.now()) return null;
+  const [, role, expiry, signature] = match;
+  const version = role === 'admin' ? '' : await state(data => staffVersion(data.staffCredentials?.[role]));
+  if (role !== 'admin' && !version) return null;
+  return same(sign(role + '.' + expiry + '.' + version), signature) ? role : null;
 }
 async function payload(req, limit = 16000, allowForm = false) {
   const type = (req.headers['content-type'] || '').split(';')[0];
@@ -215,6 +227,71 @@ function mobile(value) {
   fail(400, 'Mobil nömrəni 050 123 45 67 və ya +994 50 123 45 67 formatında yazın.');
 }
 
+function openVisit(data, table, now) {
+  const visits = data.visits ??= [];
+  const current = visits.find(visit => visit.tableId === table.id && !visit.closed);
+  if (current) return current;
+  const visit = { id: token(), tableId: table.id, table: table.name, opened: now, closed: null };
+  for (const order of data.orders) {
+    if (order.tableId === table.id && !order.visitId && order.status !== 'cancelled' && !order.bill?.paid) order.visitId = visit.id;
+  }
+  visits.unshift(visit);
+  return visit;
+}
+function report(data, now) {
+  const today = dayStart(dateInBaku(now));
+  const local = new Date(now + bakuOffset);
+  const week = today - ((local.getUTCDay() + 6) % 7) * dayLength;
+  const month = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), 1) - bakuOffset;
+  const lastMonth = Date.UTC(local.getUTCFullYear(), local.getUTCMonth() - 1, 1) - bakuOffset;
+  const paid = data.orders.filter(order => Number.isFinite(order.bill?.paid) && order.bill.paid <= now);
+  function totals(start, end) {
+    const result = { receipts: 0, sales: 0, fees: 0, tips: 0, total: 0, methods: {} };
+    for (const order of paid) {
+      if (order.bill.paid < start || order.bill.paid >= end) continue;
+      result.receipts++;
+      result.sales += order.subtotal ?? order.total;
+      result.fees += order.serviceFee ?? 0;
+      result.tips += order.bill.tip ?? 0;
+      result.total += amountDue(order);
+      const method = order.bill.payment;
+      result.methods[method] = (result.methods[method] ?? 0) + amountDue(order);
+    }
+    return result;
+  }
+  return {
+    today: totals(today, now + 1), week: totals(week, now + 1), month: totals(month, now + 1),
+    lastMonth: totals(lastMonth, month), monthStart: month, lastMonthStart: lastMonth
+  };
+}
+function visitOverview(data, now) {
+  const today = dayStart(dateInBaku(now));
+  return (data.visits ?? []).filter(visit => !visit.closed || visit.closed >= today).map(visit => {
+    const orders = data.orders.filter(order => order.visitId === visit.id && order.status !== 'cancelled');
+    const receipts = orders.filter(order => order.bill?.paid).map(order => ({
+      number: order.id.slice(0, 6).toUpperCase(), paid: order.bill.paid, payment: order.bill.payment, amount: amountDue(order)
+    }));
+    return { ...visit, today: visit.opened >= today, receipts, unpaid: orders.length - receipts.length };
+  });
+}
+const kitchenOrder = ({ id, table, items, note, status, created, eta }) => ({
+  id, table, items: items.map(({name, quantity}) => ({name, quantity})), note, status, created, eta
+});
+function staffDashboard(data, role) {
+  const orders = data.orders.filter((order, index) => index < 100 || ['new', 'preparing', 'ready'].includes(order.status)
+    || (!order.bill?.paid && order.status !== 'cancelled'));
+  if (role === 'kitchen') return { role, orders: orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status)).map(kitchenOrder) };
+  const now = Date.now();
+  const view = { role, orders: orders.map(publicOrder), tables: data.tables, visits: visitOverview(data, now), report: report(data, now) };
+  if (role === 'cashier') return view;
+  return { ...view,
+    staffConfigured: Object.fromEntries(staffRoles.map(role => [role, Boolean(data.staffCredentials?.[role])])),
+    paymentSettings: { ...paymentConfig(data), serviceFeeBasisPoints: serviceRate(data) },
+    reservations: (data.reservations ?? []).filter(row => row.end > now).sort((a, b) => a.start - b.start),
+    menu: data.menu.map(displayMenuItem)
+  };
+}
+
 async function api(req, res, url) {
   const [, , route, id, extra] = url.pathname.split('/');
   const method = req.method;
@@ -223,9 +300,19 @@ async function api(req, res, url) {
   if (route === 'login' && method === 'POST') {
     limited('login:' + ip, 10, 600000);
     const body = await payload(req);
-    if (typeof body.password !== 'string' || !same(body.password, password)) fail(401, 'Şifrə yanlışdır.');
+    const role = body.role ?? 'admin';
+    if (typeof body.password !== 'string' || body.password.length > 256) fail(401, 'Şifrə yanlışdır.');
+    let version = '';
+    if (role === 'admin') {
+      if (!same(body.password, password)) fail(401, 'Şifrə yanlışdır.');
+    } else {
+      if (!staffRoles.includes(role)) fail(401, 'Giriş yanlışdır.');
+      const credential = await state(data => data.staffCredentials?.[role]);
+      if (!credential || !same(await derivePassword(body.password, credential.salt), credential.hash)) fail(401, 'Şifrə yanlışdır və ya giriş hələ qurulmayıb.');
+      version = staffVersion(credential);
+    }
     const expiry = String(Date.now() + 43200000);
-    res.setHeader('Set-Cookie', authCookie(expiry + '.' + sign(expiry), 43200));
+    res.setHeader('Set-Cookie', authCookie(role + '.' + expiry + '.' + sign(role + '.' + expiry + '.' + version), 43200));
     return { ok: true };
   }
   if (route === 'logout' && method === 'POST') {
@@ -244,6 +331,7 @@ async function api(req, res, url) {
       date, today, lastDay, durationMinutes: reservationLength / 60000,
       tables: data.tables.filter(table => table.active).map(table => ({
         id: bookingTableId(table), name: table.name, occupiedUntil: table.occupiedUntil > now ? table.occupiedUntil : null,
+        occupiedNow: (data.visits ?? []).some(visit => visit.tableId === table.id && !visit.closed),
         reservedNow: date === today && (data.reservations ?? []).some(booking => booking.tableId === table.id
           && booking.status === 'confirmed' && booking.start <= now && now < booking.end),
         slots: (data.reservations ?? [])
@@ -271,7 +359,7 @@ async function api(req, res, url) {
       if (previous) return { status: previous.status };
       const now = Date.now();
       if (start <= now || date > dayStart(dateInBaku(now + 30 * dayLength))) fail(400, 'Gələcək tarix və saat seçin.');
-      if (table.occupiedUntil > start || bookings.some(row => row.tableId === table.id && liveReservation(row)
+      if (table.occupiedUntil > start || (data.visits ?? []).some(visit => visit.tableId === table.id && !visit.closed && now + reservationLength > start) || bookings.some(row => row.tableId === table.id && liveReservation(row)
         && overlaps(start, end, row.start, row.end))) fail(409, 'Masa bu saatda məşğuldur. Başqa masa və ya saat seçin.');
       if (bookings.filter(row => row.phone === phone && row.status === 'pending' && row.end > now).length >= 3) fail(429, 'Bu nömrə üçün gözləyən rezerv sorğularının limiti dolub.');
       bookings.push({ id: token(), requestId: body.requestId, tableId: table.id, table: table.name, phone, start, end, status: 'pending' });
@@ -343,22 +431,46 @@ async function api(req, res, url) {
       const order = { id: token(), requestId: body.requestId, tableId: table.id, table: table.name,
         items, note: clean(body.note, 250), subtotal, serviceFee: fee, serviceFeeBasisPoints, total,
         status: 'new', created: now, eta: now + Math.max(...items.map(item => item.minutes)) * 60000 };
+      order.visitId = openVisit(data, table, now).id;
       data.orders.unshift(order);
       return publicOrder(order);
     }, true);
   }
   if (route !== 'admin') fail(404, 'Səhifə tapılmadı.');
-  if (!isAdmin(req)) fail(401, 'Panelə daxil olun.');
-  if (method === 'GET' && !id) return state(data => ({ ...data,
-    paymentSettings: { ...paymentConfig(data), serviceFeeBasisPoints: serviceRate(data) },
-    reservations: (data.reservations ?? []).filter(row => row.end > Date.now()).sort((a, b) => a.start - b.start),
-    menu: data.menu.map(displayMenuItem),
-    orders: data.orders.filter((order, index) => index < 100 || ['new', 'preparing', 'ready'].includes(order.status)
-      || (order.bill && !order.bill.paid && order.status !== 'cancelled')).map(publicOrder)
-  }));
+  const role = await authenticatedRole(req);
+  if (!role) fail(401, 'Panelə daxil olun.');
+  if (method === 'GET' && !id) {
+    const panel = url.searchParams.get('panel') ?? 'admin';
+    if (!['admin', ...staffRoles].includes(panel)) fail(404, 'Panel tapılmadı.');
+    if (role !== 'admin' && role !== panel) fail(403, 'Bu panel üçün giriş icazəniz yoxdur.');
+    return state(data => staffDashboard(data, panel));
+  }
   if (method === 'POST') {
+    if (role === 'kitchen' && id !== 'order' || role === 'cashier' && !['order', 'bill', 'visit'].includes(id)) fail(403, 'Bu əməliyyata icazəniz yoxdur.');
     const body = await payload(req, id === 'menu' ? Math.ceil(maxPhotoSize / 3) * 4 + 12000 : undefined);
+    if (id === 'staff-credentials') {
+      if (!staffRoles.includes(body.role) || typeof body.password !== 'string' || body.password.length < 12 || body.password.length > 128) fail(400, 'İşçi şifrəsi 12–128 simvol olmalıdır.');
+      const salt = token();
+      const hash = await derivePassword(body.password, salt);
+      return state(data => {
+        (data.staffCredentials ??= {})[body.role] = { salt, hash };
+        return { ok: true };
+      }, true);
+    }
     return state(data => {
+      if (id === 'visit') {
+        if (!['open', 'close'].includes(body.action)) fail(400, 'Əməliyyatı seçin.');
+        const table = data.tables.find(table => table.id === extra);
+        if (!table || (body.action === 'open' && !table.active)) fail(404, 'Masa tapılmadı.');
+        if (body.action === 'open') return openVisit(data, table, Date.now());
+        const visit = (data.visits ?? []).find(entry => entry.id === body.visitId && entry.tableId === table.id);
+        if (!visit) fail(404, 'Masa oturuşu tapılmadı.');
+        if (visit.closed) return visit;
+        if (data.orders.some(order => order.visitId === visit.id && order.status !== 'cancelled' && !order.bill?.paid)) fail(409, 'Ödənilməmiş sifariş var. Əvvəlcə hesabı bağlayın.');
+        visit.closed = Date.now();
+        table.occupiedUntil = null;
+        return visit;
+      }
       if (id === 'occupancy') {
         const table = data.tables.find(table => table.id === extra && table.active);
         if (!table) fail(404, 'Aktiv masa tapılmadı.');
@@ -422,21 +534,30 @@ async function api(req, res, url) {
       }
       if (id === 'bill') {
         const order = data.orders.find(entry => entry.id === extra);
-        if (!order?.bill || order.status === 'cancelled') fail(404, 'Hesab sorğusu tapılmadı.');
+        if (!order || order.status === 'cancelled') fail(404, 'Hesab sorğusu tapılmadı.');
+        if (!order.bill && body.payment === 'cash' && order.status === 'served') {
+          order.bill = { payment: 'cash', tip: 0, requested: Date.now(), paid: null };
+        }
+        if (!order.bill) fail(404, 'Hesab sorğusu tapılmadı.');
         if (onlineMethod(order.bill.payment)) fail(409, 'Onlayn ödənişi Epoint təsdiqləyir.');
+        const table = data.tables.find(entry => entry.id === order.tableId);
+        if (!order.visitId && !order.bill.paid && table) order.visitId = openVisit(data, table, Date.now()).id;
         order.bill.paid ??= Date.now();
         return order.bill;
       }
       if (id === 'order') {
         const order = data.orders.find(entry => entry.id === extra);
         if (!order) fail(404, 'Sifariş tapılmadı.');
+        if (role === 'kitchen' && !['preparing', 'ready'].includes(body.status)
+          || role === 'cashier' && !['served', 'cancelled'].includes(body.status)) fail(403, 'Bu sifariş əməliyyatına icazəniz yoxdur.');
+        if (body.status === 'cancelled' && order.bill?.paid) fail(409, 'Ödənilmiş sifariş ləğv edilə bilməz.');
         if (!statuses[order.status].includes(body.status)) fail(409, 'Sifarişin vəziyyəti dəyişib. Paneli yeniləyin.');
         if (body.status === 'preparing') {
           if (!integer(body.minutes, 1, 240)) fail(400, 'Hazırlıq müddəti 1–240 dəqiqə olmalıdır.');
           order.eta = Date.now() + body.minutes * 60000;
         }
         order.status = body.status;
-        return publicOrder(order);
+        return role === 'kitchen' ? kitchenOrder(order) : publicOrder(order);
       }
       fail(404, 'Səhifə tapılmadı.');
     }, true);
@@ -480,7 +601,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(svg);
     }
     const asset = files[url.pathname];
-    if (!asset && !/^\/(?:admin\/?|m\/[a-f0-9]{36}|sifarish\/[a-f0-9]{36})?$/.test(url.pathname)) fail(404, 'Səhifə tapılmadı.');
+    if (!asset && !/^\/(?:(?:admin|kassa|metbex)\/?|m\/[a-f0-9]{36}|sifarish\/[a-f0-9]{36})?$/.test(url.pathname)) fail(404, 'Səhifə tapılmadı.');
     res.setHeader('Content-Type', asset ? asset + (asset.startsWith('image/') ? '' : '; charset=utf-8') : 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
     const file = asset ? url.pathname.slice(1) : 'index.html';

@@ -48,3 +48,21 @@ Epoint-in imzalanmış nəticəsindən sonra ödənilmiş kimi göstərilir.
 
 Canlı ödənişləri aktivləşdirməzdən əvvəl davamlı verilənlər bazası qoşun.
 Sifarişlər, ödəniş sorğuları və admin ayarları həmin bazada saxlanılır.
+
+## Kassa, mətbəx və hesabatlar
+
+Admin panelində **İşçi girişləri** bölməsində kassa və mətbəx üçün ayrı
+şifrə təyin edin. Kassa `/kassa`, mətbəx `/metbex` ünvanındadır.
+Mətbəx sifarişi qəbul edir, hazırlıq müddətini dəyişir və hazır olduğunu
+qeyd edir. Kassa sifarişin təqdim edildiyini və nağd ödənişin alındığını
+qeyd edə bilər.
+
+Masada ilk sifariş oturuşu açır. Kassa masanı əl ilə də aça bilər.
+Müştəri gedəndə kassada **Masanı bağla** seçin. Açıq hesabı olan masa
+bağlana bilməz. Hesabatda daxilolmalar ödənişin təsdiqləndiyi vaxta görə
+hesablanır. Gün, həftə və ay Bakı vaxtı ilə göstərilir. Həftə bazar ertəsi
+başlayır. Adminin ay müqayisəsi cari ayın bu günədək nəticəsini keçən ayın
+tam nəticəsi ilə müqayisə edir.
+
+Sifariş tarixçəsi, aylıq hesabatlar və işçi girişləri üçün Render-də
+davamlı PostgreSQL bazası (`DATABASE_URL`) və ya davamlı disk lazımdır.
