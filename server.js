@@ -6,9 +6,14 @@ const { DatabaseSync } = require('node:sqlite');
 const { Pool } = require('pg');
 const QRCode = require('qrcode');
 
+const recording = process.env.RECORDING_MODE === '1'
+  && (process.env.NODE_ENV !== 'production' || process.env.RENDER_SERVICE_NAME === 'masa-menyu-studio');
+const studioTables = [1, 2, 7].map(number => ({
+  id: String(number).padStart(36, '0'), name: 'Masa ' + number, active: true
+}));
 const token = () => crypto.randomBytes(18).toString('hex');
 const initial = {
-  tables: [],
+  tables: recording ? studioTables : [],
   orders: [],
   onlinePayments: false,
   reservations: [],
@@ -35,7 +40,7 @@ function displayMenuItem({ photo, ...item }) {
     image: photo ? '/food/' + item.id + '/' + photo.version + '.jpg' : sample ? '/food/' + item.id + '.webp' : null };
 }
 
-const pool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL }) : null;
+const pool = !recording && process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL }) : null;
 let sqlite;
 async function setup() {
   const seed = process.env.RESTAURANT_BOOTSTRAP
@@ -151,14 +156,15 @@ const publicOrder = ({ requestId, tableId, ...order }) => order;
 
 const epointPublic = process.env.EPOINT_PUBLIC_KEY;
 const epointPrivate = process.env.EPOINT_PRIVATE_KEY;
-const epointReady = Boolean(epointPublic && epointPrivate);
+const epointReady = !recording && Boolean(epointPublic && epointPrivate);
+const recordingWallet = payment => recording && ['apple', 'google'].includes(payment);
 const paymentOrigin = 'https://epoint.az';
 const checkoutRequests = new Map();
 const onlineMethod = payment => payment === 'online' || payment === 'card';
-const serviceRate = data => data.serviceFeeBasisPoints ?? 1000;
+const serviceRate = data => data.serviceFeeBasisPoints ?? (recording ? 500 : 1000);
 const serviceFee = (subtotal, basisPoints) => Math.round(subtotal * basisPoints / 10000);
 const amountDue = order => order.total + (order.bill?.tip ?? 0);
-const paymentConfig = data => ({ configured: epointReady, enabled: epointReady && data.onlinePayments === true });
+const paymentConfig = data => ({ configured: epointReady, enabled: epointReady && data.onlinePayments === true || recording });
 const signEpoint = data => crypto.createHash('sha1').update(epointPrivate + data + epointPrivate).digest('base64');
 
 async function createCheckout(order) {
@@ -196,6 +202,7 @@ async function requestBill(orderId, payment, tip) {
       if (onlineMethod(payment) && !paymentConfig(data).enabled) fail(503, 'Onlayn ödəniş hazırda bağlıdır.');
       order.bill = { payment, tip, requested: Date.now(), paid: null };
     }
+    if (recordingWallet(payment)) order.bill.paid ??= Date.now();
     return order;
   }, true);
   if (!onlineMethod(payment) || order.bill.paid || order.bill.widget || order.bill.redirect) return order.bill;
@@ -288,9 +295,9 @@ const kitchenOrder = ({ id, table, items, note, status, created, eta }) => ({
 function staffDashboard(data, role) {
   const orders = data.orders.filter((order, index) => index < 100 || ['new', 'preparing', 'ready'].includes(order.status)
     || (!order.bill?.paid && order.status !== 'cancelled'));
-  if (role === 'kitchen') return { role, orders: orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status)).map(kitchenOrder) };
+  if (role === 'kitchen') return { role, recording, orders: orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status)).map(kitchenOrder) };
   const now = Date.now();
-  const view = { role, orders: orders.map(publicOrder), tables: data.tables, visits: visitOverview(data, now), report: report(data, now), durableStorage: Boolean(pool || process.env.RENDER_DISK_PATH) };
+  const view = { role, recording, orders: orders.map(publicOrder), tables: data.tables, visits: visitOverview(data, now), report: report(data, now), durableStorage: Boolean(pool || process.env.RENDER_DISK_PATH) };
   if (role === 'cashier') return view;
   return { ...view,
     staffConfigured: Object.fromEntries(staffRoles.map(role => [role, Boolean(data.staffCredentials?.[role])])),
@@ -305,6 +312,23 @@ async function api(req, res, url) {
   const method = req.method;
   const ip = production ? (req.headers['x-forwarded-for'] || '').split(',').at(-1).trim() : req.socket.remoteAddress;
   if (route === 'health' && method === 'GET') return { ok: true };
+  if (recording && route === 'studio-order' && method === 'POST') {
+    limited('studio-order:' + ip, 24, 60000);
+    await payload(req);
+    return state(data => {
+      const table = data.tables.find(table => table.active && table.id === studioTables.at(-1).id) || data.tables.find(table => table.active);
+      if (!table) fail(409, 'Ödəniş üçün aktiv masa seçilməyib.');
+      const items = initial.menu.filter(item => ['burger', 'salad'].includes(item.id))
+        .map(({ name, price, minutes }) => ({ name, price, minutes, quantity: 1 }));
+      const subtotal = items.reduce((amount, item) => amount + item.price, 0);
+      const serviceFeeBasisPoints = serviceRate(data);
+      const fee = serviceFee(subtotal, serviceFeeBasisPoints);
+      const order = { id: token(), tableId: table.id, table: table.name, items, status: 'served',
+        subtotal, serviceFee: fee, serviceFeeBasisPoints, total: subtotal + fee, created: Date.now() };
+      data.orders.unshift(order);
+      return { id: order.id, tableId: table.id };
+    }, true);
+  }
   if (route === 'login' && method === 'POST') {
     limited('login:' + ip, 10, 600000);
     const body = await payload(req);
@@ -338,7 +362,7 @@ async function api(req, res, url) {
     return state(data => ({
       date, today, lastDay, durationMinutes: reservationLength / 60000,
       tables: data.tables.filter(table => table.active).map(table => ({
-        id: bookingTableId(table), name: table.name, occupiedUntil: table.occupiedUntil > now ? table.occupiedUntil : null,
+        id: bookingTableId(table), name: table.name, ...(recording ? { menuPath: '/m/' + table.id } : {}), occupiedUntil: table.occupiedUntil > now ? table.occupiedUntil : null,
         occupiedNow: (data.visits ?? []).some(visit => visit.tableId === table.id && !visit.closed),
         reservedNow: date === today && (data.reservations ?? []).some(booking => booking.tableId === table.id
           && booking.status === 'confirmed' && booking.start <= now && now < booking.end),
@@ -355,7 +379,7 @@ async function api(req, res, url) {
     const body = await payload(req);
     const date = dayStart(body.date);
     if (typeof body.time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(body.time)) fail(400, 'Saatı seçin.');
-    const phone = mobile(body.phone);
+    const phone = recording ? '+994500000000' : mobile(body.phone);
     if (typeof body.requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.requestId)) fail(400, 'Sorğunu yenidən göndərin.');
     const start = Date.parse(body.date + 'T' + body.time + ':00+04:00');
     const end = start + reservationLength;
@@ -387,7 +411,7 @@ async function api(req, res, url) {
     if (!order) fail(404, 'Sifariş tapılmadı.');
     const checkoutComplete = Boolean(order.bill?.paid) && (!order.visitId
       || !data.orders.some(entry => entry.visitId === order.visitId && entry.status !== 'cancelled' && !entry.bill?.paid));
-    return { ...publicOrder(order), checkoutComplete, onlinePaymentAvailable: paymentConfig(data).enabled };
+    return { ...publicOrder(order), checkoutComplete, onlinePaymentAvailable: paymentConfig(data).enabled, recording };
   });
   if (route === 'payment-callback' && method === 'POST') {
     if (!epointReady) fail(503, 'Ödəniş xidməti hazır deyil.');
@@ -414,7 +438,7 @@ async function api(req, res, url) {
   if (route === 'bill' && method === 'POST') {
     limited('bill:' + ip, 30, 60000);
     const { payment, tip = 0 } = await payload(req);
-    if (payment !== 'cash' && !onlineMethod(payment)) fail(400, 'Ödəniş üsulunu seçin.');
+    if (payment !== 'cash' && !onlineMethod(payment) && !recordingWallet(payment)) fail(400, 'Ödəniş üsulunu seçin.');
     if (!integer(tip, 0, 100000)) fail(400, 'Bəxşiş 0–1000 ₼ arasında olmalıdır.');
     return requestBill(id, payment, tip);
   }
@@ -450,7 +474,7 @@ async function api(req, res, url) {
     }, true);
   }
   if (route !== 'admin') fail(404, 'Səhifə tapılmadı.');
-  const role = await authenticatedRole(req);
+  const role = recording ? 'admin' : await authenticatedRole(req);
   if (!role) fail(401, 'Panelə daxil olun.');
   if (method === 'GET' && !id) {
     const panel = url.searchParams.get('panel') ?? 'admin';
@@ -582,6 +606,7 @@ const files = { '/app.js': 'text/javascript', '/style.css': 'text/css', '/manife
 const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  if (recording) res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob:; frame-src https://epoint.az; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
   try {
     const url = new URL(req.url, 'http://localhost');
@@ -614,7 +639,8 @@ const server = http.createServer(async (req, res) => {
       return res.end(svg);
     }
     const asset = files[url.pathname];
-    if (!asset && !/^\/(?:(?:admin|kassa|metbex|menyu)\/?|m\/[a-f0-9]{36}|sifarish\/[a-f0-9]{36})?$/.test(url.pathname)) fail(404, 'Səhifə tapılmadı.');
+    if (!asset && !/^\/(?:(?:admin|kassa|metbex|menyu|odeme)\/?|m\/[a-f0-9]{36}|sifarish\/[a-f0-9]{36})?$/.test(url.pathname)) fail(404, 'Səhifə tapılmadı.');
+    if (url.pathname === '/odeme' && !recording) fail(404, 'Səhifə tapılmadı.');
     res.setHeader('Content-Type', asset ? asset + (asset.startsWith('image/') ? '' : '; charset=utf-8') : 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
     const file = asset ? url.pathname.slice(1) : 'index.html';

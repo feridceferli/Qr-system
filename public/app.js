@@ -5,7 +5,7 @@ const money = cents => (cents / 100).toFixed(2).replace('.', ',') + ' ₼';
 const time = date => new Intl.DateTimeFormat('az-AZ', { timeZone: 'Asia/Baku', hour: '2-digit', minute: '2-digit' }).format(date);
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const label = { new: 'Qəbul gözləyir', preparing: 'Hazırlanır', ready: 'Hazırdır', served: 'Təqdim edildi', cancelled: 'Ləğv edildi' };
-const paymentLabel = { cash: 'Nağd', pos: 'POS-terminal (köhnə sorğu)', online: 'Apple Pay / Google Pay', card: 'Bank kartı' };
+const paymentLabel = { cash: 'Nağd', pos: 'POS-terminal (köhnə sorğu)', online: 'Apple Pay / Google Pay', card: 'Bank kartı', apple: 'Apple Pay', google: 'Google Pay' };
 const remaining = order => Math.max(0, Math.ceil((order.eta - Date.now()) / 60000));
 const storage = {
   get(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } },
@@ -244,7 +244,8 @@ async function tracking(id) {
       <label data-custom-tip ${selectedTip === 'custom' ? '' : 'hidden'}>Bəxşiş məbləği (₼)
         <input name="custom-tip" type="number" inputmode="decimal" min="0" max="1000" step="0.01" value="${escape(customTip)}" ${selectedTip === 'custom' ? 'required' : 'disabled'}></label>
       <div class="payment-actions">
-        ${order.onlinePaymentAvailable ? '<button type="submit" class="primary" value="online">Apple Pay / Google Pay</button><button type="submit" class="button" value="card">Kartla ödə</button>'
+        ${order.recording ? '<button type="submit" class="primary wallet-apple" value="apple">Apple Pay</button><button type="submit" class="button wallet-google" value="google">Google Pay</button>'
+          : order.onlinePaymentAvailable ? '<button type="submit" class="primary" value="online">Apple Pay / Google Pay</button><button type="submit" class="button" value="card">Kartla ödə</button>'
           : '<p class="muted">Onlayn ödəniş hazırda bağlıdır.</p>'}
         <button type="submit" class="button" value="cash">Nağd · Hesabı istə</button>
       </div></form>`);
@@ -264,7 +265,30 @@ async function tracking(id) {
       updateBreakdown();
     });
     updateBreakdown();
-    submit(form, (_, button) => sendBill(button.value, estimateTip()));
+    submit(form, (_, button) => {
+      const method = button.value;
+      const tip = estimateTip();
+      if (order.recording && ['apple', 'google'].includes(method)) return openWallet(method, tip);
+      return sendBill(method, tip);
+    });
+  }
+  async function openWallet(method, tip) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'wallet-sheet';
+    dialog.setAttribute('aria-labelledby', 'wallet-title');
+    dialog.innerHTML = `<form method="dialog">
+      <h2 id="wallet-title">${paymentLabel[method]}</h2>
+      <p>Masa Menyu · ${escape(order.table)}</p>
+      <div class="wallet-total"><span>Ödəniləcək məbləğ</span><strong>${money(order.total + tip)}</strong></div>
+      <button class="primary wide" value="pay">Ödənişi təsdiqlə</button>
+      <button class="quiet wide" value="cancel">Ləğv et</button>
+    </form>`;
+    document.body.append(dialog);
+    const decision = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }));
+    dialog.showModal();
+    const choice = await decision;
+    dialog.remove();
+    if (choice === 'pay') await sendBill(method, tip);
   }
   async function sendBill(method, tip) {
     if (sendingBill) return;
@@ -280,10 +304,11 @@ async function tracking(id) {
       sendingBill = false;
       renderBill();
     }
+    if (order.bill?.paid) await refresh();
   }
   async function refresh() {
     const next = await api('order/' + id);
-    if (sendingBill || celebrating) return;
+    if (sendingBill || celebrating || document.querySelector('.wallet-sheet[open]')) return;
     const thanksKey = 'thanks:' + id;
     if (next.checkoutComplete && !storage.get(thanksKey)) {
       celebrating = true;
@@ -346,8 +371,10 @@ async function staff(role) {
   catch (error) { if ([401, 403].includes(error.status)) return adminLogin(role); throw error; }
   let busy = false;
   let polling = false;
-  header.innerHTML = '<button class="quiet" id="logout" type="button">Çıxış</button>';
-  header.querySelector('button').onclick = async () => {
+  header.innerHTML = dashboard.recording
+    ? '<a class="quiet" href="/admin">İdarəetmə</a>'
+    : '<button class="quiet" id="logout" type="button">Çıxış</button>';
+  if (!dashboard.recording) header.querySelector('button').onclick = async () => {
     try { await api('logout', {}); clearInterval(timer); adminLogin(role); }
     catch (error) { show(error.message); }
   };
@@ -389,7 +416,7 @@ async function staff(role) {
     const orders = dashboard.orders.filter(order => !['served','cancelled'].includes(order.status) || (cashier && order.status === 'served' && !order.bill?.paid));
     const tables = cashier ? dashboard.tables.filter(table => table.active || dashboard.visits.some(visit => visit.tableId === table.id)) : [];
     content.innerHTML = `${cashier ? `
-      ${dashboard.durableStorage ? '' : storageNotice}
+      ${dashboard.durableStorage || dashboard.recording ? '' : storageNotice}
       ${reportTable('Gəlir', ['Bu gün', 'Bu həftə', 'Bu ay'], reportingRows([dashboard.report.today, dashboard.report.week, dashboard.report.month]))}
       <h2 class="section-title">Masa oturuşları</h2><div class="grid">${tables.map(tableCard).join('') || '<p>Aktiv masa yoxdur.</p>'}</div>` : ''}
       <h2 class="section-title">${cashier ? 'Açıq sifariş və hesablar' : 'Mətbəx sifarişləri'}</h2>
@@ -448,8 +475,10 @@ async function admin() {
   let updating = false;
   stopAdmin?.();
   stopAdmin = () => clearInterval(refreshTimer);
-  header.innerHTML = '<button class="quiet" id="logout" type="button">Çıxış</button>';
-  header.querySelector('button').onclick = async () => {
+  header.innerHTML = current.recording
+    ? '<div class="row wrap"><a class="quiet" href="/kassa">Kassa</a><a class="quiet" href="/metbex">Mətbəx</a></div>'
+    : '<button class="quiet" id="logout" type="button">Çıxış</button>';
+  if (!current.recording) header.querySelector('button').onclick = async () => {
     try { await api('logout', {}); stopAdmin(); adminLogin(); }
     catch (error) { show(error.message); }
   };
@@ -495,7 +524,7 @@ async function admin() {
     const bills = current.orders.filter(order => order.bill && !order.bill.paid && order.status !== 'cancelled');
     document.querySelector('#admin-tabs').innerHTML = Object.entries({
       orders: `Sifarişlər${waiting ? ' · ' + waiting : ''}`,
-      bills: `Hesablar${bills.length ? ' · ' + bills.length : ''}`, reservations: `Rezervlər${pending ? ' · ' + pending : ''}`, tables: 'Masalar', menu: 'Menyu', payments: 'Ödəniş ayarları', reports: 'Hesabatlar', staff: 'İşçi girişləri'
+      bills: `Hesablar${bills.length ? ' · ' + bills.length : ''}`, reservations: `Rezervlər${pending ? ' · ' + pending : ''}`, tables: 'Masalar', menu: 'Menyu', payments: 'Ödəniş ayarları', reports: 'Hesabatlar', ...(current.recording ? {} : { staff: 'İşçi girişləri' })
     }).map(([id, name]) => `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}</button>`).join('');
     if (tab === 'orders') {
       const active = current.orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status));
@@ -512,7 +541,7 @@ async function admin() {
         </article>`).join('') || '<p class="muted">Gözləyən hesab istəyi yoxdur.</p>'}</div>`;
     } else if (tab === 'reports') {
       const { month, lastMonth, monthStart, lastMonthStart } = current.report;
-      content.innerHTML = (current.durableStorage ? '' : storageNotice) + reportTable('Aylar üzrə gəlir müqayisəsi',
+      content.innerHTML = (current.durableStorage || current.recording ? '' : storageNotice) + reportTable('Aylar üzrə gəlir müqayisəsi',
         [monthLabel(monthStart) + ' · bu günədək', monthLabel(lastMonthStart), 'Fərq'], reportingRows([month, lastMonth], true));
     } else if (tab === 'staff') {
       content.innerHTML = `<div class="grid">${[['cashier','/kassa'],['kitchen','/metbex']].map(([role, path]) => `<form class="panel editor" data-staff-role="${role}">
@@ -528,13 +557,13 @@ async function admin() {
           value="${settings.serviceFeeBasisPoints / 100}" required></label>
         <p class="muted">Yeni sifarişlərdə məhsulların məbləğinə tətbiq edilir.</p>
         <button class="primary" type="submit">Faizi yadda saxla</button>
-        </form><form class="panel editor" data-payment-settings>
+        </form>${current.recording ? '' : `<form class="panel editor" data-payment-settings>
         <h2>Apple Pay və Google Pay</h2>
         <p class="muted">${settings.configured ? 'Epoint açarları quraşdırılıb. Cüzdanlar tacir hesabında aktiv olmalıdır.' : 'Epoint bağlantısı qurulmayıb. Render-də EPOINT_PUBLIC_KEY və EPOINT_PRIVATE_KEY əlavə edin.'}</p>
         <p class="muted">Epoint nəticə ünvanı: <code>${escape(location.origin)}/api/payment-callback</code></p>
         <label class="check"><input type="checkbox" name="enabled" ${settings.enabled ? 'checked' : ''} ${settings.configured ? '' : 'disabled'}> Onlayn ödənişi aç</label>
         <button class="primary" type="submit" ${settings.configured ? '' : 'disabled'}>Yadda saxla</button>
-      </form>`;
+      </form>`}`;
     } else if (tab === 'reservations') {
       content.innerHTML = `<div class="grid">${reservations.map(booking => `<article class="panel">
         <div class="row"><h2>${escape(booking.table)}</h2><span class="status ${booking.status === 'pending' ? 'new' : ''}">${reservationStatus[booking.status]}</span></div>
@@ -675,6 +704,7 @@ async function reservationsHome() {
         <span class="status ${occupied || reserved ? 'new' : ''}">${occupied ? 'Dolu' : reserved ? 'Rezerv olunub' : schedule.date === schedule.today ? 'Hazırda boş' : 'Rezervə açıq'}</span></div>
         ${occupied && table.occupiedUntil ? `<p class="muted">Təxmini boşalma vaxtı ${time(table.occupiedUntil)}</p>` : ''}
         ${table.slots.length ? `<ul class="reservation-slots">${table.slots.map(slot => `<li><strong>${slotLabel(slot.start, slot.end)}</strong> · ${reservationStatus[slot.status]}</li>`).join('')}</ul>` : '<p class="muted">Bu tarixə rezerv yoxdur.</p>'}
+        ${table.menuPath ? `<a class="primary reserve-button" href="${escape(table.menuPath)}">Menyunu aç</a>` : ''}
         <button class="button reserve-button" data-reserve="${table.id}" type="button">Saat seç və rezerv et</button>
       </article>`;
     }).join('') || '<p class="muted">Hazırda rezerv üçün masa açılmayıb.</p>';
@@ -739,6 +769,12 @@ async function start() {
   if (route === 'metbex') return staff('kitchen');
   if (route === 'm') return menu(id);
   if (route === 'menyu') return menu();
+  if (route === 'odeme') {
+    const order = await api('studio-order', {});
+    storage.set('table:' + order.id, order.tableId);
+    location.replace('/sifarish/' + order.id);
+    return;
+  }
   if (route === 'sifarish') return tracking(id);
   return reservationsHome();
 }

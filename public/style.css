@@ -107,3 +107,12 @@ textarea{resize:vertical}
 .thanks-confetti{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:3}
 .thanks-confetti span{position:absolute;top:48%;left:50%;width:8px;height:12px;border-radius:2px}
 .thanks-confetti span:nth-child(3n){width:9px;height:9px;border-radius:50%}
+.wallet-apple{background:#171717;border-color:#171717;color:#fff}
+.wallet-google{background:#fff;color:#1f1f1f}
+.wallet-sheet{width:min(calc(100% - 1.5rem),28rem);border:1px solid var(--border);border-radius:20px;padding:1.4rem;background:var(--surface);color:var(--ink)}
+.wallet-sheet::backdrop{background:rgba(21,35,29,.57)}
+.wallet-sheet form{margin-top:0}
+.wallet-sheet p{margin-top:.6rem}
+.wallet-total{display:grid;gap:.2rem;margin:1rem 0;padding:.8rem .9rem;background:var(--soft);border-radius:11px}
+.wallet-total strong{font-size:1.75rem;line-height:1.15}
+.wallet-sheet .quiet{margin-top:.45rem}
