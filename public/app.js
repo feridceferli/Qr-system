@@ -80,10 +80,17 @@ async function encodePhoto(file) {
   }
 }
 
+const feeRateLabel = points => new Intl.NumberFormat('az-AZ', { maximumFractionDigits: 2 }).format(points / 100) + '%';
+function feeLines(order) {
+  if (order.subtotal === undefined) return '';
+  return `<div class="line"><span>Məhsulların məbləği</span><strong>${money(order.subtotal)}</strong></div>
+    <div class="line"><span>Xidmət haqqı (${feeRateLabel(order.serviceFeeBasisPoints)})</span><strong>${money(order.serviceFee)}</strong></div>`;
+}
+
 async function menu(tableId) {
-  const table = await api('table/' + tableId);
+  let table = await api('table/' + tableId);
   const cart = new Map();
-  const categories = [...new Set(table.menu.map(item => item.category))];
+  const categories = () => [...new Set(table.menu.map(item => item.category))];
   let category = '';
   let requestId;
   let note = '';
@@ -92,11 +99,12 @@ async function menu(tableId) {
   app.innerHTML = `<section class="hero">
     <span class="eyebrow"><i></i> ${escape(table.name)}</span>
     <h1>Menyu</h1><p>Sevdiyiniz yeməkləri seçin, sifarişinizi birbaşa mətbəxə göndərin.</p>
-    </section><nav id="categories" class="tabs" aria-label="Menyu kateqoriyaları"></nav>
+    <p id="menu-service-fee"></p></section><nav id="categories" class="tabs" aria-label="Menyu kateqoriyaları"></nav>
     <section id="products" class="products"></section>
     <section id="basket" class="basket" hidden></section>`;
   function render(restore) {
-    document.querySelector('#categories').innerHTML = ['', ...categories].map((name, index) => `<button type="button" data-category="${index}" aria-pressed="${name === category}">${escape(name || 'Hamısı')}</button>`).join('');
+    document.querySelector('#menu-service-fee').textContent = 'Məcburi xidmət haqqı ' + feeRateLabel(table.serviceFeeBasisPoints);
+    document.querySelector('#categories').innerHTML = ['', ...categories()].map((name, index) => `<button type="button" data-category="${index}" aria-pressed="${name === category}">${escape(name || 'Hamısı')}</button>`).join('');
     document.querySelector('#products').innerHTML = table.menu.filter(item => !category || category === item.category).map(item => `
       <article class="product">${item.image ? `<img class="product-photo" src="${escape(item.image)}" alt="${escape(item.name)}" width="760" height="475" loading="lazy" decoding="async">` : ''}
       <div class="product-copy"><span class="eyebrow">${escape(item.category)}</span>
@@ -111,18 +119,34 @@ async function menu(tableId) {
     basket.hidden = !cart.size;
     if (cart.size) {
       const items = table.menu.filter(item => cart.has(item.id)).map(item => ({ ...item, quantity: cart.get(item.id) }));
-      const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
-      basket.innerHTML = `<h2>Səbət</h2>${orderLines({items})}<form>
+      const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+      const serviceFeeBasisPoints = table.serviceFeeBasisPoints;
+      const serviceFee = Math.round(subtotal * serviceFeeBasisPoints / 10000);
+      const total = subtotal + serviceFee;
+      basket.innerHTML = `<h2>Səbət</h2>${orderLines({items})}
+      <div class="total">${feeLines({subtotal, serviceFeeBasisPoints, serviceFee})}</div><form>
         <label>Qeyd <span class="muted">(istəyə görə)</span><textarea name="note" maxlength="250" rows="2">${escape(note)}</textarea></label>
         <button class="primary wide" type="submit">Sifariş ver · ${money(total)}</button>
       </form>`;
       basket.querySelector('textarea').addEventListener('input', event => { note = event.target.value; requestId = null; });
       submit(basket.querySelector('form'), async () => {
         requestId ||= crypto.randomUUID();
-        const order = await api('order/' + tableId, { requestId, note, items: items.map(({ id, quantity }) => ({ id, quantity })) });
-        storage.set('order:' + tableId, order.id);
-        storage.set('table:' + order.id, tableId);
-        location.assign('/sifarish/' + order.id);
+        try {
+          const order = await api('order/' + tableId, { requestId, note, expectedTotal: total, items: items.map(({ id, quantity }) => ({ id, quantity })) });
+          storage.set('order:' + tableId, order.id);
+          storage.set('table:' + order.id, tableId);
+          location.assign('/sifarish/' + order.id);
+        } catch (error) {
+          if (error.status === 409) {
+            table = await api('table/' + tableId);
+            const available = new Set(table.menu.map(item => item.id));
+            for (const id of cart.keys()) if (!available.has(id)) cart.delete(id);
+            if (!categories().includes(category)) category = '';
+            requestId = null;
+            render();
+          }
+          throw error;
+        }
       });
     }
     if (restore) app.querySelector(restore)?.focus({ preventScroll: true });
@@ -131,7 +155,7 @@ async function menu(tableId) {
     const button = event.target.closest('button');
     if (!button) return;
     if (button.dataset.category !== undefined) {
-      category = (['', ...categories])[Number(button.dataset.category)];
+      category = (['', ...categories()])[Number(button.dataset.category)];
       render(`[data-category="${button.dataset.category}"]`);
     }
     if (button.dataset.item) {
@@ -147,7 +171,7 @@ async function menu(tableId) {
 
 function paymentBreakdown(order, tip) {
   return `<div class="payment-summary">
-    <div class="line"><span>Hesab</span><strong>${money(order.total)}</strong></div>
+    ${order.subtotal === undefined ? `<div class="line"><span>Hesab</span><strong>${money(order.total)}</strong></div>` : feeLines(order)}
     <div class="line"><span>Bəxşiş</span><strong>${money(tip)}</strong></div>
     <div class="line total"><span>Yekun məbləğ</span><strong>${money(order.total + tip)}</strong></div>
   </div>`;
@@ -177,7 +201,7 @@ async function tracking(id) {
       }
       return;
     }
-    const estimateTip = () => selectedTip === 'custom' ? Math.round(Number(customTip) * 100) : Math.min(100000, Math.round(order.total * Number(selectedTip) / 100));
+    const estimateTip = () => selectedTip === 'custom' ? Math.round(Number(customTip) * 100) : Math.min(100000, Math.round((order.subtotal ?? order.total) * Number(selectedTip) / 100));
     panel.insertAdjacentHTML('beforeend', `<form>
       <fieldset class="tip-options"><legend>Bəxşiş (istəyə görə)</legend>
         ${[['0','Bəxşişsiz'],['5','5%'],['10','10%'],['15','15%'],['custom','Başqa məbləğ']].map(([value,name]) =>
@@ -236,7 +260,7 @@ async function tracking(id) {
       <section class="panel tracking"><div class="row">${status(order)}</div>
       <h2>${minutes(order)}</h2>
       ${['new', 'preparing'].includes(order.status) ? `<p class="muted">Təxmini hazır olma vaxtı ${time(order.eta)}</p>` : ''}
-      <div class="order-lines">${orderLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
+      <div class="order-lines">${orderLines(order)}${feeLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
       ${order.status === 'served' ? '<section id="bill-panel" class="checkout"></section>' : ''}
       ${typeof tableId === 'string' && /^[a-f0-9]{36}$/.test(tableId) ? `<a class="button" href="/m/${tableId}">Menyuya qayıt</a>` : ''}
       <p id="connection" class="muted" role="status"></p></section>`;
@@ -292,7 +316,7 @@ async function admin() {
   function orderCard(order) {
     return `<article class="panel"><div class="row"><h2>${escape(order.table)}</h2>${status(order)}</div>
       <p class="muted">#${order.id.slice(0, 6).toUpperCase()} · ${time(order.created)} · ${minutes(order)}</p>
-      <div class="order-lines">${orderLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
+      <div class="order-lines">${orderLines(order)}${feeLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
       ${order.note ? `<p class="note">${escape(order.note)}</p>` : ''}
       ${order.bill?.paid ? `<p class="note">Ödənilib · ${paymentLabel[order.bill.payment]} · ${money(order.total + (order.bill.tip ?? 0))}</p>
         ${order.bill.tip ? `<p class="muted">Bəxşiş ${money(order.bill.tip)}</p>` : ''}` : ''}
@@ -337,7 +361,13 @@ async function admin() {
         </article>`).join('') || '<p class="muted">Gözləyən hesab istəyi yoxdur.</p>'}</div>`;
     } else if (tab === 'payments') {
       const settings = current.paymentSettings;
-      content.innerHTML = `<form class="panel editor" data-payment-settings>
+      content.innerHTML = `<form class="panel editor" data-service-fee>
+        <h2>Məcburi xidmət haqqı</h2>
+        <label>Faiz (%)<input name="percentage" type="number" min="0.01" max="100" step="0.01" inputmode="decimal"
+          value="${settings.serviceFeeBasisPoints / 100}" required></label>
+        <p class="muted">Yeni sifarişlərdə məhsulların məbləğinə tətbiq edilir.</p>
+        <button class="primary" type="submit">Faizi yadda saxla</button>
+        </form><form class="panel editor" data-payment-settings>
         <h2>Apple Pay və Google Pay</h2>
         <p class="muted">${settings.configured ? 'Epoint açarları quraşdırılıb. Cüzdanlar tacir hesabında aktiv olmalıdır.' : 'Epoint bağlantısı qurulmayıb. Render-də EPOINT_PUBLIC_KEY və EPOINT_PRIVATE_KEY əlavə edin.'}</p>
         <p class="muted">Epoint nəticə ünvanı: <code>${escape(location.origin)}/api/payment-callback</code></p>
@@ -373,7 +403,9 @@ async function admin() {
     content.querySelectorAll('form').forEach(form => submit(form, async (data, button) => {
       updating = true;
       try {
-        if (form.hasAttribute('data-payment-settings')) {
+        if (form.hasAttribute('data-service-fee')) {
+          await api('admin/service-fee', { basisPoints: Math.round(Number(data.get('percentage')) * 100) });
+        } else if (form.hasAttribute('data-payment-settings')) {
           await api('admin/payment-settings', { enabled: data.has('enabled') });
         } else if (form.dataset.booking) {
           await api('admin/reservation/' + form.dataset.booking, { status: button.value });

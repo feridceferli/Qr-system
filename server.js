@@ -135,6 +135,8 @@ const epointReady = Boolean(epointPublic && epointPrivate);
 const paymentOrigin = 'https://epoint.az';
 const checkoutRequests = new Map();
 const onlineMethod = payment => payment === 'online' || payment === 'card';
+const serviceRate = data => data.serviceFeeBasisPoints ?? 1000;
+const serviceFee = (subtotal, basisPoints) => Math.round(subtotal * basisPoints / 10000);
 const amountDue = order => order.total + (order.bill?.tip ?? 0);
 const paymentConfig = data => ({ configured: epointReady, enabled: epointReady && data.onlinePayments === true });
 const signEpoint = data => crypto.createHash('sha1').update(epointPrivate + data + epointPrivate).digest('base64');
@@ -279,7 +281,7 @@ async function api(req, res, url) {
   if (route === 'table' && method === 'GET') return state(data => {
     const table = data.tables.find(entry => entry.id === id && entry.active);
     if (!table) fail(404, 'Bu masa aktiv deyil. Masanın QR kodunu yenidən yoxlayın.');
-    return { name: table.name, menu: data.menu.filter(item => item.active).map(displayMenuItem) };
+    return { name: table.name, serviceFeeBasisPoints: serviceRate(data), menu: data.menu.filter(item => item.active).map(displayMenuItem) };
   });
   if (route === 'order' && method === 'GET') return state(data => {
     const order = data.orders.find(entry => entry.id === id);
@@ -333,8 +335,13 @@ async function api(req, res, url) {
         return { name: product.name, price: product.price, quantity: selection.quantity, minutes: product.minutes };
       });
       const now = Date.now();
+      const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+      const serviceFeeBasisPoints = serviceRate(data);
+      const fee = serviceFee(subtotal, serviceFeeBasisPoints);
+      const total = subtotal + fee;
+      if (body.expectedTotal !== undefined && body.expectedTotal !== total) fail(409, 'Səbətin məbləği dəyişdi. Yekunu yoxlayıb yenidən göndərin.');
       const order = { id: token(), requestId: body.requestId, tableId: table.id, table: table.name,
-        items, note: clean(body.note, 250), total: items.reduce((total, item) => total + item.price * item.quantity, 0),
+        items, note: clean(body.note, 250), subtotal, serviceFee: fee, serviceFeeBasisPoints, total,
         status: 'new', created: now, eta: now + Math.max(...items.map(item => item.minutes)) * 60000 };
       data.orders.unshift(order);
       return publicOrder(order);
@@ -343,7 +350,7 @@ async function api(req, res, url) {
   if (route !== 'admin') fail(404, 'Səhifə tapılmadı.');
   if (!isAdmin(req)) fail(401, 'Panelə daxil olun.');
   if (method === 'GET' && !id) return state(data => ({ ...data,
-    paymentSettings: paymentConfig(data),
+    paymentSettings: { ...paymentConfig(data), serviceFeeBasisPoints: serviceRate(data) },
     reservations: (data.reservations ?? []).filter(row => row.end > Date.now()).sort((a, b) => a.start - b.start),
     menu: data.menu.map(displayMenuItem),
     orders: data.orders.filter((order, index) => index < 100 || ['new', 'preparing', 'ready'].includes(order.status)
@@ -401,6 +408,11 @@ async function api(req, res, url) {
         if (existing) Object.assign(existing, item);
         else data.menu.push(item);
         return displayMenuItem(item);
+      }
+      if (id === 'service-fee') {
+        if (!integer(body.basisPoints, 1, 10000)) fail(400, 'Xidmət haqqı 0,01%–100% arasında olmalıdır.');
+        data.serviceFeeBasisPoints = body.basisPoints;
+        return { serviceFeeBasisPoints: data.serviceFeeBasisPoints };
       }
       if (id === 'payment-settings') {
         if (typeof body.enabled !== 'boolean') fail(400, 'Ödəniş ayarı yanlışdır.');
