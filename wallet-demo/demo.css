@@ -1,0 +1,15 @@
+.demo-main{max-width:34rem}
+.demo-main h1{font-size:clamp(3rem,10vw,4.4rem)}
+.demo-amount{display:grid;gap:.2rem;padding:1rem;background:var(--soft);border-radius:12px}
+.demo-amount strong,.dialog-total{font-size:2.15rem;line-height:1.15;letter-spacing:-.04em;font-weight:750}
+.demo-breakdown{margin:.8rem 0 0}
+.demo-breakdown dd{margin:0;font-weight:650}
+.demo-main .payment-actions button{width:100%;min-height:48px;font-size:1rem}
+.wallet-apple{background:#171717;border-color:#171717}
+.wallet-google{background:#fff;color:#1f1f1f}
+#demo-status:not([hidden]){margin-top:1rem}
+dialog{width:min(100% - 2rem,28rem);border:1px solid var(--border);border-radius:18px;padding:1.25rem;background:var(--surface);color:var(--ink)}
+dialog::backdrop{background:rgba(15,25,20,.55)}
+dialog form{margin:0}
+dialog h2{margin:.3rem 0 .7rem}
+.dialog-total{margin:.7rem 0 1.15rem}

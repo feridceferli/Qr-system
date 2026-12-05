@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="az">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Ödəniş demosu · Masa Menyu</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="demo.css">
+  <script defer src="demo.js"></script>
+</head>
+<body>
+  <header class="top"><div class="frame">
+    <span class="brand"><span class="mark" aria-hidden="true">M</span>Masa Menyu</span>
+    <span class="status">Demo rejimi</span>
+  </div></header>
+  <main class="demo-main frame">
+    <section class="hero compact">
+      <span class="eyebrow">Masa 7 · Təqdim edildi</span>
+      <h1>Ödəniş</h1>
+      <p>Nümunə sifariş. Real pul tutulmur.</p>
+    </section>
+    <section class="panel">
+      <div class="demo-amount">
+        <span>Yekun məbləğ</span><strong id="total">23,10 ₼</strong>
+      </div>
+      <dl class="demo-breakdown">
+        <div class="line"><dt>Məhsullar</dt><dd>22,00 ₼</dd></div>
+        <div class="line"><dt>Xidmət haqqı (5%)</dt><dd>1,10 ₼</dd></div>
+        <div class="line"><dt>Bəxşiş</dt><dd id="tip">0,00 ₼</dd></div>
+      </dl>
+      <fieldset class="tip-options">
+        <legend>Bəxşiş (istəyə görə)</legend>
+        <label><input type="radio" name="tip" value="0" checked> Bəxşişsiz</label>
+        <label><input type="radio" name="tip" value="5"> 5%</label>
+        <label><input type="radio" name="tip" value="10"> 10%</label>
+        <label><input type="radio" name="tip" value="15"> 15%</label>
+      </fieldset>
+      <div class="payment-actions">
+        <button class="primary wallet-apple" type="button" data-wallet="Apple Pay">Apple Pay</button>
+        <button class="button wallet-google" type="button" data-wallet="Google Pay">Google Pay</button>
+      </div>
+      <p id="demo-status" class="note" role="status" hidden></p>
+    </section>
+  </main>
+  <dialog id="wallet-dialog" aria-labelledby="wallet-title">
+    <form method="dialog">
+      <span class="eyebrow">Nümunə əməliyyat</span>
+      <h2 id="wallet-title"></h2>
+      <p>Masa Menyu · Masa 7</p>
+      <p class="dialog-total" id="wallet-total"></p>
+      <div class="row wrap">
+        <button class="primary" value="confirm">Testi təsdiqlə</button>
+        <button class="quiet" value="cancel">Bağla</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
