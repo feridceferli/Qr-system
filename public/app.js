@@ -704,7 +704,6 @@ async function reservationsHome() {
         <span class="status ${occupied || reserved ? 'new' : ''}">${occupied ? 'Dolu' : reserved ? 'Rezerv olunub' : schedule.date === schedule.today ? 'Hazırda boş' : 'Rezervə açıq'}</span></div>
         ${occupied && table.occupiedUntil ? `<p class="muted">Təxmini boşalma vaxtı ${time(table.occupiedUntil)}</p>` : ''}
         ${table.slots.length ? `<ul class="reservation-slots">${table.slots.map(slot => `<li><strong>${slotLabel(slot.start, slot.end)}</strong> · ${reservationStatus[slot.status]}</li>`).join('')}</ul>` : '<p class="muted">Bu tarixə rezerv yoxdur.</p>'}
-        ${table.menuPath ? `<a class="primary reserve-button" href="${escape(table.menuPath)}">Menyunu aç</a>` : ''}
         <button class="button reserve-button" data-reserve="${table.id}" type="button">Saat seç və rezerv et</button>
       </article>`;
     }).join('') || '<p class="muted">Hazırda rezerv üçün masa açılmayıb.</p>';
