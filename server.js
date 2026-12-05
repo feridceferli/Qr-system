@@ -374,6 +374,9 @@ async function api(req, res, url) {
       return { status: 'pending' };
     }, true);
   }
+  if (route === 'menu' && method === 'GET') return state(data => ({
+    name: 'Masa Menyu', serviceFeeBasisPoints: serviceRate(data), menu: data.menu.filter(item => item.active).map(displayMenuItem)
+  }));
   if (route === 'table' && method === 'GET') return state(data => {
     const table = data.tables.find(entry => entry.id === id && entry.active);
     if (!table) fail(404, 'Bu masa aktiv deyil. Masanın QR kodunu yenidən yoxlayın.');
@@ -382,7 +385,9 @@ async function api(req, res, url) {
   if (route === 'order' && method === 'GET') return state(data => {
     const order = data.orders.find(entry => entry.id === id);
     if (!order) fail(404, 'Sifariş tapılmadı.');
-    return { ...publicOrder(order), onlinePaymentAvailable: paymentConfig(data).enabled };
+    const checkoutComplete = Boolean(order.bill?.paid) && (!order.visitId
+      || !data.orders.some(entry => entry.visitId === order.visitId && entry.status !== 'cancelled' && !entry.bill?.paid));
+    return { ...publicOrder(order), checkoutComplete, onlinePaymentAvailable: paymentConfig(data).enabled };
   });
   if (route === 'payment-callback' && method === 'POST') {
     if (!epointReady) fail(503, 'Ödəniş xidməti hazır deyil.');
@@ -609,7 +614,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(svg);
     }
     const asset = files[url.pathname];
-    if (!asset && !/^\/(?:(?:admin|kassa|metbex)\/?|m\/[a-f0-9]{36}|sifarish\/[a-f0-9]{36})?$/.test(url.pathname)) fail(404, 'Səhifə tapılmadı.');
+    if (!asset && !/^\/(?:(?:admin|kassa|metbex|menyu)\/?|m\/[a-f0-9]{36}|sifarish\/[a-f0-9]{36})?$/.test(url.pathname)) fail(404, 'Səhifə tapılmadı.');
     res.setHeader('Content-Type', asset ? asset + (asset.startsWith('image/') ? '' : '; charset=utf-8') : 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
     const file = asset ? url.pathname.slice(1) : 'index.html';
