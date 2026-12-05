@@ -5,7 +5,7 @@ const money = cents => (cents / 100).toFixed(2).replace('.', ',') + ' ₼';
 const time = date => new Intl.DateTimeFormat('az-AZ', { timeZone: 'Asia/Baku', hour: '2-digit', minute: '2-digit' }).format(date);
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const label = { new: 'Qəbul gözləyir', preparing: 'Hazırlanır', ready: 'Hazırdır', served: 'Təqdim edildi', cancelled: 'Ləğv edildi' };
-const paymentLabel = { cash: 'Nağd', pos: 'POS-terminal' };
+const paymentLabel = { cash: 'Nağd', pos: 'POS-terminal (köhnə sorğu)', online: 'Onlayn ödəniş' };
 const remaining = order => Math.max(0, Math.ceil((order.eta - Date.now()) / 60000));
 const storage = {
   get(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } },
@@ -153,27 +153,58 @@ async function tracking(id) {
   function renderBill() {
     const panel = document.querySelector('#bill-panel');
     if (!panel || order.status === 'cancelled') return;
+    if (order.bill?.payment === 'online' && !order.bill.paid) {
+      if (order.bill.widget) {
+        panel.innerHTML = `<h3>Apple Pay və Google Pay</h3>
+          <iframe class="payment-frame" src="${escape(order.bill.widget)}" title="Epoint ödənişi" allow="payment https://epoint.az"></iframe>
+          <p class="muted" role="status">Ödəniş Epoint tərəfindən təsdiqlənəndə status yenilənəcək.</p>`;
+      } else {
+        panel.innerHTML = '<form><button class="primary" type="submit">Ödəniş səhifəsini yenidən aç</button></form>';
+        submit(panel.querySelector('form'), () => sendBill('online'));
+      }
+      return;
+    }
     if (order.bill) {
       panel.innerHTML = `<p class="note" role="status">${order.bill.paid ? 'Ödənilib' : 'Hesab istəyi işçiyə göndərildi'} · ${paymentLabel[order.bill.payment]}</p>`;
       return;
     }
+    const canPay = order.onlinePaymentAvailable && ['ready', 'served'].includes(order.status);
     panel.innerHTML = `<form><label>Ödəniş üsulu<select name="payment" required>
       <option value="">Seçin</option>
-      ${Object.entries(paymentLabel).map(([key, name]) => `<option value="${key}" ${payment === key ? 'selected' : ''}>${name}</option>`).join('')}
-      </select></label><button class="primary" type="submit">Hesabı istə</button></form>`;
+      <option value="cash" ${payment === 'cash' ? 'selected' : ''}>Nağd</option>
+      <option value="online" ${payment === 'online' && canPay ? 'selected' : ''} ${canPay ? '' : 'disabled'}>Onlayn ödə · Apple Pay / Google Pay</option>
+      </select></label><button class="primary" type="submit">Hesabı istə</button>
+      ${canPay ? '' : `<p class="muted">${order.onlinePaymentAvailable ? 'Onlayn ödəniş sifariş hazır olanda açılacaq.' : 'Onlayn ödəniş hazırda bağlıdır.'}</p>`}
+      </form>`;
     const form = panel.querySelector('form');
-    form.elements.payment.onchange = event => { payment = event.target.value; };
-    submit(form, async data => {
-      sendingBill = true;
-      try {
-        order.bill = await api('bill/' + id, { payment: data.get('payment') });
-        renderBill();
-      } finally { sendingBill = false; }
-    });
+    form.elements.payment.onchange = event => {
+      payment = event.target.value;
+      form.querySelector('button').textContent = payment === 'online' ? 'Ödə' : 'Hesabı istə';
+    };
+    if (payment === 'online' && canPay) form.querySelector('button').textContent = 'Ödə';
+    submit(form, data => sendBill(data.get('payment')));
+  }
+  async function sendBill(method) {
+    sendingBill = true;
+    try {
+      order.bill = await api('bill/' + id, { payment: method });
+    } catch (error) {
+      if (method === 'online') {
+        try { order = await api('order/' + id); } catch {}
+      }
+      throw error;
+    } finally {
+      sendingBill = false;
+      renderBill();
+    }
   }
   async function refresh() {
     const next = await api('order/' + id);
-    if (sendingBill || document.querySelector('#bill-panel')?.contains(document.activeElement)) return;
+    if (sendingBill) return;
+    if (!next.bill?.paid && document.querySelector('.payment-frame')) return;
+    if (next.status === order?.status && JSON.stringify(next.bill) === JSON.stringify(order?.bill)
+      && next.onlinePaymentAvailable === order?.onlinePaymentAvailable
+      && document.querySelector('#bill-panel')?.contains(document.activeElement)) return;
     order = next;
     app.innerHTML = `<section class="hero compact"><span class="eyebrow"><i></i> ${escape(order.table)}</span>
       <h1>Sifarişiniz</h1><p>#${id.slice(0, 6).toUpperCase()} · ${time(order.created)}</p></section>
@@ -238,6 +269,7 @@ async function admin() {
       <p class="muted">#${order.id.slice(0, 6).toUpperCase()} · ${time(order.created)} · ${minutes(order)}</p>
       <div class="order-lines">${orderLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
       ${order.note ? `<p class="note">${escape(order.note)}</p>` : ''}
+      ${order.bill?.paid ? `<p class="note">Ödənilib · ${paymentLabel[order.bill.payment]}</p>` : ''}
       <form data-order="${order.id}">${actions(order)}</form></article>`;
   }
   function editor(type, item = {}) {
@@ -260,7 +292,7 @@ async function admin() {
     const bills = current.orders.filter(order => order.bill && !order.bill.paid && order.status !== 'cancelled');
     document.querySelector('#admin-tabs').innerHTML = Object.entries({
       orders: `Sifarişlər${waiting ? ' · ' + waiting : ''}`,
-      bills: `Hesablar${bills.length ? ' · ' + bills.length : ''}`, tables: 'Masalar', menu: 'Menyu'
+      bills: `Hesablar${bills.length ? ' · ' + bills.length : ''}`, tables: 'Masalar', menu: 'Menyu', payments: 'Ödəniş ayarları'
     }).map(([id, name]) => `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}</button>`).join('');
     if (tab === 'orders') {
       const active = current.orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status));
@@ -273,8 +305,17 @@ async function admin() {
         <div class="row"><h2>${escape(order.table)}</h2><span class="status">${paymentLabel[order.bill.payment]}</span></div>
         <p class="muted">#${order.id.slice(0, 6).toUpperCase()} · ${time(order.bill.requested)}</p>
         <p><strong>${money(order.total)}</strong></p>
-        <form data-bill="${order.id}"><button type="submit" class="primary">Ödənildi</button></form>
+        ${order.bill.payment === 'online' ? '<p class="muted">Epoint təsdiqi gözlənilir.</p>' : `<form data-bill="${order.id}"><button type="submit" class="primary">Ödənildi</button></form>`}
         </article>`).join('') || '<p class="muted">Gözləyən hesab istəyi yoxdur.</p>'}</div>`;
+    } else if (tab === 'payments') {
+      const settings = current.paymentSettings;
+      content.innerHTML = `<form class="panel editor" data-payment-settings>
+        <h2>Apple Pay və Google Pay</h2>
+        <p class="muted">${settings.configured ? 'Epoint açarları quraşdırılıb. Cüzdanlar tacir hesabında aktiv olmalıdır.' : 'Epoint bağlantısı qurulmayıb. Render-də EPOINT_PUBLIC_KEY və EPOINT_PRIVATE_KEY əlavə edin.'}</p>
+        <p class="muted">Epoint nəticə ünvanı: <code>${escape(location.origin)}/api/payment-callback</code></p>
+        <label class="check"><input type="checkbox" name="enabled" ${settings.enabled ? 'checked' : ''} ${settings.configured ? '' : 'disabled'}> Onlayn ödənişi aç</label>
+        <button class="primary" type="submit" ${settings.configured ? '' : 'disabled'}>Yadda saxla</button>
+      </form>`;
     } else if (tab === 'tables') {
       content.innerHTML = `<div class="grid">${editor('table')}${current.tables.map(table => `
         <article class="panel table-card"><div class="row"><h2>${escape(table.name)}</h2><span class="status">${table.active ? 'Aktiv' : 'Bağlı'}</span></div>
@@ -295,7 +336,9 @@ async function admin() {
     content.querySelectorAll('form').forEach(form => submit(form, async (data, button) => {
       updating = true;
       try {
-        if (form.dataset.bill) {
+        if (form.hasAttribute('data-payment-settings')) {
+          await api('admin/payment-settings', { enabled: data.has('enabled') });
+        } else if (form.dataset.bill) {
           await api('admin/bill/' + form.dataset.bill, {});
         } else if (form.dataset.order) {
           if (button.value === 'cancelled' && !confirm('Sifarişi ləğv etmək istəyirsiniz?')) return;

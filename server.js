@@ -10,6 +10,7 @@ const token = () => crypto.randomBytes(18).toString('hex');
 const initial = {
   tables: [],
   orders: [],
+  onlinePayments: false,
   menu: [
     { id: 'burger', name: 'Ev burgeri', category: 'Əsas yeməklər', description: 'Mal əti, çedar, turşu xiyar və ev sousu', price: 1250, minutes: 18, active: true },
     { id: 'pasta', name: 'Göbələkli pasta', category: 'Əsas yeməklər', description: 'Qaymaqlı göbələk sousu və parmezan', price: 1400, minutes: 20, active: true },
@@ -103,13 +104,15 @@ function isAdmin(req) {
   const match = /(?:^|; )admin=(\d+)\.([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '');
   return match && Number(match[1]) > Date.now() && same(sign(match[1]), match[2]);
 }
-async function payload(req, limit = 16000) {
-  if (req.headers['content-type'] !== 'application/json') fail(415, 'JSON tələb olunur.');
+async function payload(req, limit = 16000, allowForm = false) {
+  const type = (req.headers['content-type'] || '').split(';')[0];
+  if (type !== 'application/json' && !(allowForm && type === 'application/x-www-form-urlencoded')) fail(415, 'Məlumat formatı dəstəklənmir.');
   let body = '';
   for await (const part of req) {
     body += part;
     if (body.length > limit) fail(413, 'Məlumat çox böyükdür.');
   }
+  if (type === 'application/x-www-form-urlencoded') return Object.fromEntries(new URLSearchParams(body));
   let data;
   try { data = JSON.parse(body); } catch { fail(400, 'Məlumatı oxumaq mümkün olmadı.'); }
   if (!data || typeof data !== 'object' || Array.isArray(data)) fail(400, 'Məlumat yanlışdır.');
@@ -118,6 +121,58 @@ async function payload(req, limit = 16000) {
 const clean = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 const statuses = { new: ['preparing', 'cancelled'], preparing: ['preparing', 'ready', 'cancelled'], ready: ['served'], served: [], cancelled: [] };
 const publicOrder = ({ requestId, tableId, ...order }) => order;
+
+const epointPublic = process.env.EPOINT_PUBLIC_KEY;
+const epointPrivate = process.env.EPOINT_PRIVATE_KEY;
+const epointReady = Boolean(epointPublic && epointPrivate);
+const paymentOrigin = 'https://epoint.az';
+const widgetRequests = new Map();
+const paymentConfig = data => ({ configured: epointReady, enabled: epointReady && data.onlinePayments === true });
+const signEpoint = data => crypto.createHash('sha1').update(epointPrivate + data + epointPrivate).digest('base64');
+
+async function createWidget(orderId, total) {
+  const data = Buffer.from(JSON.stringify({ public_key: epointPublic, amount: total / 100,
+    order_id: orderId, description: 'Masa Menyu #' + orderId.slice(0, 6).toUpperCase() })).toString('base64');
+  try {
+    const response = await fetch(paymentOrigin + '/api/1/token/widget', { method: 'POST',
+      body: new URLSearchParams({ data, signature: signEpoint(data) }), signal: AbortSignal.timeout(9000), redirect: 'error' });
+    if (!response.ok) throw new Error();
+    const result = await response.json();
+    const url = new URL(result.widget_url);
+    if (result.status !== 'success' || url.origin !== paymentOrigin || !url.pathname.startsWith('/api/1/token/widget/') || url.username || url.password) throw new Error();
+    return url.href;
+  } catch {
+    fail(502, 'Ödəniş səhifəsi açıla bilmədi. Bir qədər sonra yenidən yoxlayın.');
+  }
+}
+
+async function onlineCheckout(orderId) {
+  const order = await state(data => {
+    const order = data.orders.find(entry => entry.id === orderId);
+    if (!order) fail(404, 'Sifariş tapılmadı.');
+    if (order.bill?.payment === 'online' && order.bill.paid) return order;
+    if (order.bill && order.bill.payment !== 'online') fail(409, 'Bu sifariş üçün hesab artıq istənilib.');
+    if (!order.bill && !paymentConfig(data).enabled) fail(503, 'Onlayn ödəniş hazırda bağlıdır.');
+    if (!epointReady) fail(503, 'Onlayn ödəniş hazırda əlçatan deyil.');
+    if (!['ready', 'served'].includes(order.status)) fail(409, 'Onlayn ödəniş sifariş hazır olanda açılır.');
+    if (!order.bill && !data.tables.some(table => table.id === order.tableId && table.active)) fail(409, 'Bu masa aktiv deyil.');
+    order.bill ??= { payment: 'online', requested: Date.now(), paid: null };
+    return order;
+  }, true);
+  if (order.bill.paid || order.bill.widget) return order.bill;
+  if (!widgetRequests.has(orderId)) {
+    const request = (async () => {
+      const widget = await createWidget(orderId, order.total);
+      return state(data => {
+        const bill = data.orders.find(entry => entry.id === orderId).bill;
+        bill.widget ??= widget;
+        return bill;
+      }, true);
+    })().finally(() => widgetRequests.delete(orderId));
+    widgetRequests.set(orderId, request);
+  }
+  return widgetRequests.get(orderId);
+}
 
 async function api(req, res, url) {
   const [, , route, id, extra] = url.pathname.split('/');
@@ -145,12 +200,34 @@ async function api(req, res, url) {
   if (route === 'order' && method === 'GET') return state(data => {
     const order = data.orders.find(entry => entry.id === id);
     if (!order) fail(404, 'Sifariş tapılmadı.');
-    return publicOrder(order);
+    return { ...publicOrder(order), onlinePaymentAvailable: paymentConfig(data).enabled };
   });
+  if (route === 'payment-callback' && method === 'POST') {
+    if (!epointReady) fail(503, 'Ödəniş xidməti hazır deyil.');
+    const body = await payload(req, 32000, true);
+    if (typeof body.data !== 'string' || typeof body.signature !== 'string'
+      || !same(signEpoint(body.data), body.signature)) fail(403, 'İmza yanlışdır.');
+    let result;
+    try { result = JSON.parse(Buffer.from(body.data, 'base64').toString('utf8')); }
+    catch { fail(400, 'Ödəniş məlumatı yanlışdır.'); }
+    if (result?.status !== 'success') return { ok: true };
+    return state(data => {
+      const order = data.orders.find(entry => entry.id === result.order_id);
+      if (order?.bill?.payment !== 'online') fail(404, 'Ödəniş tapılmadı.');
+      const amount = typeof result.amount === 'number' || typeof result.amount === 'string' ? Number(result.amount) : NaN;
+      if (amount !== order.total / 100 || (result.currency && result.currency !== 'AZN')
+        || typeof result.transaction !== 'string' || !result.transaction) fail(400, 'Ödəniş məlumatı uyğun gəlmir.');
+      if (order.bill.paid && order.bill.transaction !== result.transaction) fail(409, 'Başqa əməliyyat artıq təsdiqlənib.');
+      order.bill.transaction = result.transaction;
+      order.bill.paid ??= Date.now();
+      return { ok: true };
+    }, true);
+  }
   if (route === 'bill' && method === 'POST') {
     limited('bill:' + ip, 30, 60000);
     const { payment } = await payload(req);
-    if (payment !== 'cash' && payment !== 'pos') fail(400, 'Ödəniş üsulunu seçin.');
+    if (payment === 'online') return onlineCheckout(id);
+    if (payment !== 'cash') fail(400, 'Ödəniş üsulunu seçin.');
     return state(data => {
       const order = data.orders.find(entry => entry.id === id);
       if (!order) fail(404, 'Sifariş tapılmadı.');
@@ -189,6 +266,7 @@ async function api(req, res, url) {
   if (route !== 'admin') fail(404, 'Səhifə tapılmadı.');
   if (!isAdmin(req)) fail(401, 'Panelə daxil olun.');
   if (method === 'GET' && !id) return state(data => ({ ...data,
+    paymentSettings: paymentConfig(data),
     menu: data.menu.map(displayMenuItem),
     orders: data.orders.filter((order, index) => index < 100 || ['new', 'preparing', 'ready'].includes(order.status)
       || (order.bill && !order.bill.paid && order.status !== 'cancelled')).map(publicOrder)
@@ -227,9 +305,16 @@ async function api(req, res, url) {
         else data.menu.push(item);
         return displayMenuItem(item);
       }
+      if (id === 'payment-settings') {
+        if (typeof body.enabled !== 'boolean') fail(400, 'Ödəniş ayarı yanlışdır.');
+        if (body.enabled && !epointReady) fail(409, 'Əvvəlcə Render-də Epoint açarlarını quraşdırın.');
+        data.onlinePayments = body.enabled;
+        return paymentConfig(data);
+      }
       if (id === 'bill') {
         const order = data.orders.find(entry => entry.id === extra);
         if (!order?.bill || order.status === 'cancelled') fail(404, 'Hesab sorğusu tapılmadı.');
+        if (order.bill.payment === 'online') fail(409, 'Onlayn ödənişi Epoint təsdiqləyir.');
         order.bill.paid ??= Date.now();
         return order.bill;
       }
@@ -254,7 +339,7 @@ const files = { '/app.js': 'text/javascript', '/style.css': 'text/css', '/manife
 const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+  res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob:; frame-src https://epoint.az; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
   try {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname.startsWith('/api/')) {

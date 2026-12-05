@@ -75,3 +75,5 @@ textarea{resize:vertical}
 #notice.visible{visibility:visible}
 #bill-panel select{display:block;width:100%;margin-top:.25rem;border:1px solid var(--border);border-radius:9px;padding:.65rem .75rem;background:white;color:var(--ink);font:inherit;font-size:16px}
 #bill-panel .primary{margin-bottom:.6rem}
+.payment-frame{display:block;width:100%;min-height:400px;border:1px solid var(--border);border-radius:12px;background:white}
+[data-payment-settings] code{overflow-wrap:anywhere}

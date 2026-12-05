@@ -34,3 +34,17 @@ ilə tətbiqi quraşdırmaq mümkündür.
 - `ADMIN_PASSWORD` ən azı 12 simvoldan ibarət gizli dəyərdir. Dəyişdirilməsi köhnə sessiyaları ləğv edir, ayrıca `SESSION_SECRET` quraşdırılmayıbsa.
 - QR kodu `PUBLIC_URL` və ya Render-in avtomatik `RENDER_EXTERNAL_URL` dəyərindən yaradılır. Xüsusi domenə keçəndə çap edilmiş kodların linklərini də nəzərə alın.
 - Davamlı yaddaş üçün `DATABASE_URL` ilə PostgreSQL qoşun və ya davamlı disk qoşaraq `DATA_DIR` dəyərini həmin diskə yönəldin. Yerli SQLite Render-in disk qoşulmamış servisində yayım və yenidən başlatma zamanı sıfırlana bilər.
+
+## Apple Pay və Google Pay
+
+Epoint tacir hesabında hər iki cüzdanı aktivləşdirin və Apple Pay üçün domeni
+təsdiqləyin. Render-də `EPOINT_PUBLIC_KEY` və `EPOINT_PRIVATE_KEY` dəyərlərini
+əlavə edin. Epoint-də nəticə URL-i kimi saytın
+`/api/payment-callback` HTTPS ünvanını qeyd edin. Admin panelində **Ödəniş
+ayarları** bölməsindən onlayn ödənişi aktivləşdirin. Seçim sifariş hazır
+olandan sonra açılır. Ödəniş üsullarının cihazda görünməsini Epoint
+idarə edir. Nağd hesab sorğusunu işçi təsdiqləyir. Onlayn ödəniş yalnız
+Epoint-in imzalanmış nəticəsindən sonra ödənilmiş kimi göstərilir.
+
+Canlı ödənişləri aktivləşdirməzdən əvvəl davamlı verilənlər bazası qoşun.
+Sifarişlər, ödəniş sorğuları və admin ayarları həmin bazada saxlanılır.
