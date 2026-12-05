@@ -43,7 +43,15 @@ async function setup() {
   if (seed && (!Array.isArray(seed.tables) || !Array.isArray(seed.menu))) {
     throw new Error('RESTAURANT_BOOTSTRAP requires tables and menu arrays');
   }
-  const initialData = JSON.stringify(seed ? { ...initial, tables: seed.tables, menu: seed.menu } : initial);
+  const initialData = JSON.stringify(seed ? {
+    ...initial,
+    tables: seed.tables,
+    menu: seed.menu,
+    orders: seed.orders ?? [],
+    reservations: seed.reservations ?? [],
+    serviceFeeBasisPoints: seed.serviceFeeBasisPoints,
+    onlinePayments: seed.onlinePayments === true
+  } : initial);
   if (pool) {
     await pool.query('CREATE TABLE IF NOT EXISTS restaurant_state (id integer PRIMARY KEY, data jsonb NOT NULL)');
     await pool.query('INSERT INTO restaurant_state VALUES (1, $1) ON CONFLICT DO NOTHING', [initialData]);
@@ -282,7 +290,7 @@ function staffDashboard(data, role) {
     || (!order.bill?.paid && order.status !== 'cancelled'));
   if (role === 'kitchen') return { role, orders: orders.filter(order => ['new', 'preparing', 'ready'].includes(order.status)).map(kitchenOrder) };
   const now = Date.now();
-  const view = { role, orders: orders.map(publicOrder), tables: data.tables, visits: visitOverview(data, now), report: report(data, now) };
+  const view = { role, orders: orders.map(publicOrder), tables: data.tables, visits: visitOverview(data, now), report: report(data, now), durableStorage: Boolean(pool || process.env.RENDER_DISK_PATH) };
   if (role === 'cashier') return view;
   return { ...view,
     staffConfigured: Object.fromEntries(staffRoles.map(role => [role, Boolean(data.staffCredentials?.[role])])),

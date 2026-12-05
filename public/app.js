@@ -286,6 +286,7 @@ function reportTable(title, columns, rows) {
 const reportFields = [
   ['receipts', 'Ödənilmiş hesab sayı'], ['sales', 'Məhsullar'], ['fees', 'Xidmət haqqı'], ['tips', 'Bəxşiş'], ['total', 'Cəmi daxilolma']
 ];
+const storageNotice = '<p class="note">Daimi baza qoşulmayıb. Servis yenidən başladıqda son daxilolmalar hesabatdan itə bilər.</p>';
 function reportingRows(periods, compare = false) {
   return [...reportFields, ...Object.entries(paymentLabel).map(([key, name]) => ['method:' + key, name])].map(([key, name]) => {
     const values = periods.map(period => key.startsWith('method:') ? period.methods[key.slice(7)] ?? 0 : period[key]);
@@ -347,6 +348,7 @@ async function staff(role) {
     const orders = dashboard.orders.filter(order => !['served','cancelled'].includes(order.status) || (cashier && order.status === 'served' && !order.bill?.paid));
     const tables = cashier ? dashboard.tables.filter(table => table.active || dashboard.visits.some(visit => visit.tableId === table.id)) : [];
     content.innerHTML = `${cashier ? `
+      ${dashboard.durableStorage ? '' : storageNotice}
       ${reportTable('Gəlir', ['Bu gün', 'Bu həftə', 'Bu ay'], reportingRows([dashboard.report.today, dashboard.report.week, dashboard.report.month]))}
       <h2 class="section-title">Masa oturuşları</h2><div class="grid">${tables.map(tableCard).join('') || '<p>Aktiv masa yoxdur.</p>'}</div>` : ''}
       <h2 class="section-title">${cashier ? 'Açıq sifariş və hesablar' : 'Mətbəx sifarişləri'}</h2>
@@ -469,7 +471,7 @@ async function admin() {
         </article>`).join('') || '<p class="muted">Gözləyən hesab istəyi yoxdur.</p>'}</div>`;
     } else if (tab === 'reports') {
       const { month, lastMonth, monthStart, lastMonthStart } = current.report;
-      content.innerHTML = reportTable('Aylar üzrə gəlir müqayisəsi',
+      content.innerHTML = (current.durableStorage ? '' : storageNotice) + reportTable('Aylar üzrə gəlir müqayisəsi',
         [monthLabel(monthStart) + ' · bu günədək', monthLabel(lastMonthStart), 'Fərq'], reportingRows([month, lastMonth], true));
     } else if (tab === 'staff') {
       content.innerHTML = `<div class="grid">${[['cashier','/kassa'],['kitchen','/metbex']].map(([role, path]) => `<form class="panel editor" data-staff-role="${role}">
