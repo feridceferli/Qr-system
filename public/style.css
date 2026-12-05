@@ -83,3 +83,12 @@ textarea{resize:vertical}
 .reservation-slots{margin:.65rem 0;padding-left:1.25rem;color:var(--muted);font-size:.9rem}
 .reserve-button{margin-top:.7rem}
 #booking-panel{max-width:44rem;margin:1rem 0}
+.checkout{border-top:1px solid var(--border);margin:1rem 0;padding-top:1rem}
+.checkout h3{margin:.1rem 0 .75rem;font:600 1.4rem Georgia,serif}
+.payment-summary{background:var(--soft);padding:.7rem .9rem;border-radius:12px;margin:.65rem 0}
+.payment-summary .total strong{font-size:1.25rem}
+.tip-options{padding:.65rem 0;border:0;margin:.85rem 0;display:flex;flex-wrap:wrap;gap:.45rem}
+.tip-options legend{font-weight:650}
+.tip-options label{font-size:.85rem;display:inline-flex;align-items:center;gap:.35rem;border:1px solid var(--border);border-radius:2rem;margin:0;padding:.45rem .7rem;cursor:pointer}
+.tip-options input{margin:0;accent-color:var(--ink)}
+.payment-actions{display:grid;gap:.5rem;margin-top:.8rem}

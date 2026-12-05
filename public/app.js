@@ -5,7 +5,7 @@ const money = cents => (cents / 100).toFixed(2).replace('.', ',') + ' ₼';
 const time = date => new Intl.DateTimeFormat('az-AZ', { timeZone: 'Asia/Baku', hour: '2-digit', minute: '2-digit' }).format(date);
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const label = { new: 'Qəbul gözləyir', preparing: 'Hazırlanır', ready: 'Hazırdır', served: 'Təqdim edildi', cancelled: 'Ləğv edildi' };
-const paymentLabel = { cash: 'Nağd', pos: 'POS-terminal (köhnə sorğu)', online: 'Onlayn ödəniş' };
+const paymentLabel = { cash: 'Nağd', pos: 'POS-terminal (köhnə sorğu)', online: 'Apple Pay / Google Pay', card: 'Bank kartı' };
 const remaining = order => Math.max(0, Math.ceil((order.eta - Date.now()) / 60000));
 const storage = {
   get(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } },
@@ -145,53 +145,78 @@ async function menu(tableId) {
   render();
 }
 
+function paymentBreakdown(order, tip) {
+  return `<div class="payment-summary">
+    <div class="line"><span>Hesab</span><strong>${money(order.total)}</strong></div>
+    <div class="line"><span>Bəxşiş</span><strong>${money(tip)}</strong></div>
+    <div class="line total"><span>Yekun məbləğ</span><strong>${money(order.total + tip)}</strong></div>
+  </div>`;
+}
+
 async function tracking(id) {
   let order;
   let sendingBill = false;
-  let payment = '';
+  let selectedTip = '0';
+  let customTip = '';
   const tableId = storage.get('table:' + id);
   function renderBill() {
     const panel = document.querySelector('#bill-panel');
-    if (!panel || order.status === 'cancelled') return;
-    if (order.bill?.payment === 'online' && !order.bill.paid) {
-      if (order.bill.widget) {
-        panel.innerHTML = `<h3>Apple Pay və Google Pay</h3>
-          <iframe class="payment-frame" src="${escape(order.bill.widget)}" title="Epoint ödənişi" allow="payment https://epoint.az"></iframe>
-          <p class="muted" role="status">Ödəniş Epoint tərəfindən təsdiqlənəndə status yenilənəcək.</p>`;
+    if (!panel) return;
+    const bill = order.bill;
+    panel.innerHTML = `<h3>Ödəniş</h3><div data-breakdown>${paymentBreakdown(order, bill?.tip ?? 0)}</div>`;
+    if (bill) {
+      if (bill.paid || bill.payment === 'cash' || bill.payment === 'pos') {
+        panel.insertAdjacentHTML('beforeend', `<p class="note" role="status">${bill.paid ? 'Ödənilib' : 'Hesab istəyi işçiyə göndərildi'} · ${paymentLabel[bill.payment]}</p>`);
+      } else if (bill.widget) {
+        panel.insertAdjacentHTML('beforeend', `<iframe class="payment-frame" src="${escape(bill.widget)}" title="Apple Pay və Google Pay ilə ödəniş" allow="payment https://epoint.az"></iframe>`);
+      } else if (bill.redirect) {
+        panel.insertAdjacentHTML('beforeend', `<a class="primary" href="${escape(bill.redirect)}">Kartla ödənişə davam et</a>`);
       } else {
-        panel.innerHTML = '<form><button class="primary" type="submit">Ödəniş səhifəsini yenidən aç</button></form>';
-        submit(panel.querySelector('form'), () => sendBill('online'));
+        panel.insertAdjacentHTML('beforeend', '<form><button class="primary" type="submit">Ödəniş səhifəsini yenidən aç</button></form>');
+        submit(panel.querySelector('form'), () => sendBill(bill.payment, bill.tip ?? 0));
       }
       return;
     }
-    if (order.bill) {
-      panel.innerHTML = `<p class="note" role="status">${order.bill.paid ? 'Ödənilib' : 'Hesab istəyi işçiyə göndərildi'} · ${paymentLabel[order.bill.payment]}</p>`;
-      return;
-    }
-    const canPay = order.onlinePaymentAvailable && ['ready', 'served'].includes(order.status);
-    panel.innerHTML = `<form><label>Ödəniş üsulu<select name="payment" required>
-      <option value="">Seçin</option>
-      <option value="cash" ${payment === 'cash' ? 'selected' : ''}>Nağd</option>
-      <option value="online" ${payment === 'online' && canPay ? 'selected' : ''} ${canPay ? '' : 'disabled'}>Onlayn ödə · Apple Pay / Google Pay</option>
-      </select></label><button class="primary" type="submit">Hesabı istə</button>
-      ${canPay ? '' : `<p class="muted">${order.onlinePaymentAvailable ? 'Onlayn ödəniş sifariş hazır olanda açılacaq.' : 'Onlayn ödəniş hazırda bağlıdır.'}</p>`}
-      </form>`;
+    const estimateTip = () => selectedTip === 'custom' ? Math.round(Number(customTip) * 100) : Math.min(100000, Math.round(order.total * Number(selectedTip) / 100));
+    panel.insertAdjacentHTML('beforeend', `<form>
+      <fieldset class="tip-options"><legend>Bəxşiş (istəyə görə)</legend>
+        ${[['0','Bəxşişsiz'],['5','5%'],['10','10%'],['15','15%'],['custom','Başqa məbləğ']].map(([value,name]) =>
+          `<label><input type="radio" name="tip-choice" value="${value}" ${selectedTip === value ? 'checked' : ''}> ${name}</label>`).join('')}
+      </fieldset>
+      <label data-custom-tip ${selectedTip === 'custom' ? '' : 'hidden'}>Bəxşiş məbləği (₼)
+        <input name="custom-tip" type="number" inputmode="decimal" min="0" max="1000" step="0.01" value="${escape(customTip)}" ${selectedTip === 'custom' ? 'required' : 'disabled'}></label>
+      <div class="payment-actions">
+        ${order.onlinePaymentAvailable ? '<button type="submit" class="primary" value="online">Apple Pay / Google Pay</button><button type="submit" class="button" value="card">Kartla ödə</button>'
+          : '<p class="muted">Onlayn ödəniş hazırda bağlıdır.</p>'}
+        <button type="submit" class="button" value="cash">Nağd · Hesabı istə</button>
+      </div></form>`);
     const form = panel.querySelector('form');
-    form.elements.payment.onchange = event => {
-      payment = event.target.value;
-      form.querySelector('button').textContent = payment === 'online' ? 'Ödə' : 'Hesabı istə';
-    };
-    if (payment === 'online' && canPay) form.querySelector('button').textContent = 'Ödə';
-    submit(form, data => sendBill(data.get('payment')));
+    const custom = form.elements['custom-tip'];
+    function updateBreakdown() {
+      const value = estimateTip();
+      panel.querySelector('[data-breakdown]').innerHTML = paymentBreakdown(order, value >= 0 && value <= 100000 ? value : 0);
+    }
+    form.addEventListener('input', event => {
+      if (event.target.name === 'tip-choice') {
+        selectedTip = event.target.value;
+        custom.disabled = selectedTip !== 'custom';
+        custom.required = !custom.disabled;
+        panel.querySelector('[data-custom-tip]').hidden = custom.disabled;
+      } else if (event.target === custom) customTip = custom.value;
+      updateBreakdown();
+    });
+    updateBreakdown();
+    submit(form, (_, button) => sendBill(button.value, estimateTip()));
   }
-  async function sendBill(method) {
+  async function sendBill(method, tip) {
+    if (sendingBill) return;
     sendingBill = true;
+    document.querySelectorAll('#bill-panel button').forEach(button => { button.disabled = true; });
     try {
-      order.bill = await api('bill/' + id, { payment: method });
+      order.bill = await api('bill/' + id, { payment: method, tip });
+      if (order.bill.redirect && !order.bill.paid) location.assign(order.bill.redirect);
     } catch (error) {
-      if (method === 'online') {
-        try { order = await api('order/' + id); } catch {}
-      }
+      try { order = await api('order/' + id); } catch {}
       throw error;
     } finally {
       sendingBill = false;
@@ -212,7 +237,7 @@ async function tracking(id) {
       <h2>${minutes(order)}</h2>
       ${['new', 'preparing'].includes(order.status) ? `<p class="muted">Təxmini hazır olma vaxtı ${time(order.eta)}</p>` : ''}
       <div class="order-lines">${orderLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
-      <div id="bill-panel"></div>
+      ${order.status === 'served' ? '<section id="bill-panel" class="checkout"></section>' : ''}
       ${typeof tableId === 'string' && /^[a-f0-9]{36}$/.test(tableId) ? `<a class="button" href="/m/${tableId}">Menyuya qayıt</a>` : ''}
       <p id="connection" class="muted" role="status"></p></section>`;
     renderBill();
@@ -269,7 +294,8 @@ async function admin() {
       <p class="muted">#${order.id.slice(0, 6).toUpperCase()} · ${time(order.created)} · ${minutes(order)}</p>
       <div class="order-lines">${orderLines(order)}<div class="line total"><span>Cəmi</span><strong>${money(order.total)}</strong></div></div>
       ${order.note ? `<p class="note">${escape(order.note)}</p>` : ''}
-      ${order.bill?.paid ? `<p class="note">Ödənilib · ${paymentLabel[order.bill.payment]}</p>` : ''}
+      ${order.bill?.paid ? `<p class="note">Ödənilib · ${paymentLabel[order.bill.payment]} · ${money(order.total + (order.bill.tip ?? 0))}</p>
+        ${order.bill.tip ? `<p class="muted">Bəxşiş ${money(order.bill.tip)}</p>` : ''}` : ''}
       <form data-order="${order.id}">${actions(order)}</form></article>`;
   }
   function editor(type, item = {}) {
@@ -306,8 +332,8 @@ async function admin() {
       content.innerHTML = `<div class="grid">${bills.map(order => `<article class="panel">
         <div class="row"><h2>${escape(order.table)}</h2><span class="status">${paymentLabel[order.bill.payment]}</span></div>
         <p class="muted">#${order.id.slice(0, 6).toUpperCase()} · ${time(order.bill.requested)}</p>
-        <p><strong>${money(order.total)}</strong></p>
-        ${order.bill.payment === 'online' ? '<p class="muted">Epoint təsdiqi gözlənilir.</p>' : `<form data-bill="${order.id}"><button type="submit" class="primary">Ödənildi</button></form>`}
+        ${paymentBreakdown(order, order.bill.tip ?? 0)}
+        ${['online', 'card'].includes(order.bill.payment) ? '<p class="muted">Epoint təsdiqi gözlənilir.</p>' : `<form data-bill="${order.id}"><button type="submit" class="primary">Ödənildi</button></form>`}
         </article>`).join('') || '<p class="muted">Gözləyən hesab istəyi yoxdur.</p>'}</div>`;
     } else if (tab === 'payments') {
       const settings = current.paymentSettings;
